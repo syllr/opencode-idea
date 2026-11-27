@@ -13,9 +13,11 @@ import {
     deploymentNotFoundText,
     findServer,
     isExcluded,
+    normalizeDeployPath,
     resolveLocalPath,
     mergeServers,
     readHostsFile,
+    readHostsFileReport,
     serverNotFoundText,
 } from './hosts.js';
 
@@ -97,17 +99,29 @@ describe('项目级路径规范', () => {
             .toThrow(/绝对路径/);
     });
 
-    it('deployPath 必须是远端 POSIX 绝对路径', () => {
-        expect(() => assertDeploymentLocalPath('project', {name: 'app', localPath: 'apps/app', deployPath: 'srv/app'}))
-            .toThrow(/远端绝对路径/);
-        expect(() => assertDeploymentLocalPath('project', {name: 'app', localPath: 'apps/app', deployPath: 'C:\\srv\\app'}))
-            .toThrow(/远端绝对路径/);
-        expect(() => assertDeploymentLocalPath('project', {name: 'app', localPath: 'apps/app', deployPath: '/srv/app'}))
-            .not.toThrow();
-        expect(() => assertDeploymentLocalPath('project', {name: 'app', localPath: 'apps/app', deployPath: '/'}))
-            .toThrow(/远端绝对路径/);
-        expect(() => assertDeploymentLocalPath('project', {name: 'app', localPath: 'apps/app', deployPath: '/srv/../etc'}))
-            .toThrow(/远端绝对路径/);
+    it('deployPath 归一成 / 开头，Windows 盘符自动补前导 /', () => {
+        const base = {name: 'app', localPath: 'apps/app'};
+        for (const ok of ['/srv/app', '/C:/app', 'C:/app', 'C:\\app']) {
+            expect(() => assertDeploymentLocalPath('project', {...base, deployPath: ok})).not.toThrow();
+        }
+        for (const bad of ['srv/app', 'C:app', '/', '/C:/', '//server/share', '/srv/../etc']) {
+            expect(() => assertDeploymentLocalPath('project', {...base, deployPath: bad}))
+                .toThrow(/远端绝对路径/);
+        }
+    });
+
+    it('Windows deployPath 读进来归一成 /C:/...', () => {
+        const path = join(workDir, 'win-deploy.json');
+        writeFileSync(path, JSON.stringify({
+            hosts: {
+                win: {
+                    host: 'h', username: 'u', password: 'p',
+                    deployments: [{name: 'app', localPath: 'apps/app', deployPath: 'C:\\srv\\app'}],
+                },
+            },
+        }));
+        const [server] = readHostsFile(path, 'project');
+        expect(server.deployments[0].deployPath).toBe('/C:/srv/app');
     });
 });
 
@@ -255,6 +269,39 @@ describe('exclude', () => {
         expect(merged[0].exclude).toEqual(['cache']);
     });
 
+    it('数字字符串端口也接受，非法端口忽略', () => {
+        const file = join(workDir, 'ports.json');
+        writeFileSync(file, JSON.stringify({hosts: {
+            a: {host: '1.1.1.1', port: '2222', username: 'u', password: 'p'},
+            b: {host: '1.1.1.1', port: 0, username: 'u', password: 'p'},
+        }}));
+        const {servers} = readHostsFileReport(file, 'project');
+        expect(servers.find((s) => s.name === 'a').port).toBe(2222);
+        expect(servers.find((s) => s.name === 'b').port).toBeUndefined();
+    });
+
+    it('hosts 路径是目录时给出明确错误', () => {
+        const dir = join(workDir, 'hosts-as-dir');
+        mkdirSync(dir, {recursive: true});
+        const report = readHostsFileReport(dir, 'project');
+        expect(report.error).toContain('是一个目录');
+    });
+
+    it('isExcluded 把尾斜杠 / 点斜杠归一后再匹配', () => {
+        expect(isExcluded('a/b', ['a/'])).toBe(true);
+        expect(isExcluded('a/b', ['./a'])).toBe(true);
+        expect(isExcluded('a', ['a/'])).toBe(true);
+        expect(isExcluded('a//b', ['a'])).toBe(true);
+    });
+
+    it('normalizeDeployPath 去掉 . 段与重复斜杠', () => {
+        expect(normalizeDeployPath('/srv//app//')).toBe('/srv/app');
+        expect(normalizeDeployPath('/srv/./app')).toBe('/srv/app');
+        expect(normalizeDeployPath('/srv/app/.')).toBe('/srv/app');
+        expect(normalizeDeployPath('C:\\Temp\\x')).toBe('/C:/Temp/x');
+        expect(normalizeDeployPath('//server/share')).toBe('//server/share');
+    });
+
     it('isExcluded 按路径前缀匹配', () => {
         expect(isExcluded('node_modules', ['node_modules'])).toBe(true);
         expect(isExcluded('node_modules/a/b.js', ['node_modules'])).toBe(true);
@@ -298,5 +345,36 @@ describe('server 级 dockerCommand', () => {
 
         const server = readHostsFile(path, 'project')[0];
         expect(server.dockerCommand).toBe('/opt/homebrew/bin/docker');
+    });
+});
+
+
+describe('privateKeyPath', () => {
+    const writeHosts = (value) => {
+        const dir = mkdtempSync(join(workDir, 'key-'));
+        mkdirSync(join(dir, '.opencode', 'remote-shell'), {recursive: true});
+        const file = join(dir, '.opencode', 'remote-shell', 'hosts.json');
+        writeFileSync(file, JSON.stringify({hosts: {
+            w: {host: '1.1.1.1', username: 'u', authType: 'KEY_PAIR', privateKeyPath: value},
+        }}));
+        return {dir, servers: readHostsFileReport(file, 'project').servers};
+    };
+
+    it('privateKeyPath 支持项目内相对路径（/ 与 \\ 都可）', () => {
+        for (const value of ['privatekey/id', 'privatekey\\id']) {
+            const {dir, servers} = writeHosts(value);
+            expect(servers[0].privateKeyPath).toBe(join(dir, 'privatekey', 'id'));
+        }
+    });
+
+    it('privateKeyPath 的绝对路径原样保留', () => {
+        const abs = join(workDir, 'abs-key');
+        const {servers} = writeHosts(abs);
+        expect(servers[0].privateKeyPath).toBe(abs);
+    });
+
+    it('Windows 盘符路径不会被当成项目相对路径', () => {
+        const {servers} = writeHosts('C:/keys/id');
+        expect(servers[0].privateKeyPath).toBe('C:/keys/id');
     });
 });

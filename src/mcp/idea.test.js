@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   callTool,
+  closeIdeSession,
   MCP_STREAM_PATH,
   ideProjectPath,
   PROBE_DOWN,
@@ -26,7 +27,7 @@ describe('serverConfig', () => {
       url: `http://127.0.0.1:64342${MCP_STREAM_PATH}`,
       headers: { IJ_MCP_SERVER_PROJECT_PATH: '/project' },
       // IDE 工具直接暴露给模型,不走 Code Mode。
-      codemode: false,
+      codemode: true,
     });
   });
 
@@ -61,24 +62,74 @@ describe('callTool', () => {
     return { calls, fetchImpl };
   };
 
-  it('echoes the Mcp-Session-Id returned by initialize on tools/call', async () => {
+  it('reuses one MCP session for repeated calls, and closes it explicitly', async () => {
     const { calls, fetchImpl } = fakeIde({ sessionId: 'sess-1' });
 
     await expect(callTool(64342, '/project', 'get_project_modules', {}, { fetchImpl })).resolves.toEqual({
       content: [{ type: 'text', text: 'ok' }],
     });
+    await expect(callTool(64342, '/project', 'get_project_modules', {}, { fetchImpl })).resolves.toEqual({
+      content: [{ type: 'text', text: 'ok' }],
+    });
 
-    // 两次 POST:先 initialize,再调用。IDE 的 Streamable-HTTP 端点会拿第二次
-    // "Server not initialized" 拒掉,除非它带上第一次返回的 session id
-    // (对着 IntelliJ IDEA 2026.2.3 实测过)。
+    // 复用：只 initialize 一次，两次调用都带同一个 session id。
+    // 每次调用都新建会话会让 IDEA 把全部工具重新注册、逐条广播 ToolListChanged。
     const posts = calls.filter((call) => call.options.method !== 'DELETE');
-    expect(posts).toHaveLength(2);
+    const initializes = posts.filter((call) => JSON.parse(call.options.body).method === 'initialize');
+    expect(initializes).toHaveLength(1);
+    expect(posts).toHaveLength(3);
     expect(posts[0].options.headers['Mcp-Session-Id']).toBeUndefined();
     expect(posts[1].options.headers['Mcp-Session-Id']).toBe('sess-1');
     expect(posts[1].options.headers.IJ_MCP_SERVER_PROJECT_PATH).toBe('/project');
-    // 用完要 DELETE，否则 IDEA 侧会留 abandoned session。
+
+    // 关掉时才 DELETE。
+    await closeIdeSession(64342, '/project', { fetchImpl });
     const close = calls.find((call) => call.options.method === 'DELETE');
     expect(close?.options.headers['Mcp-Session-Id']).toBe('sess-1');
+  });
+
+  it('re-initializes once when the cached session was closed by the IDE', async () => {
+    let initializes = 0;
+    let toolCalls = 0;
+    const fetchImpl = vi.fn(async (_url, options) => {
+      if (options.method === 'DELETE') return new Response(null, { status: 200 });
+      const body = JSON.parse(options.body);
+      if (body.method === 'initialize') {
+        initializes += 1;
+        return json({ jsonrpc: '2.0', id: 1, result: {} }, { 'mcp-session-id': `s-${initializes}` });
+      }
+      toolCalls += 1;
+      // 第一次 tools/call 回 404：缓存会话被 IDE 关掉了。
+      if (toolCalls === 1) return new Response('', { status: 404 });
+      return json({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'ok' }] } });
+    });
+
+    await expect(callTool(64342, '/project', 'get_project_modules', {}, { fetchImpl })).resolves.toEqual({
+      content: [{ type: 'text', text: 'ok' }],
+    });
+    expect(initializes).toBe(2);
+    await closeIdeSession(64342, '/project', { fetchImpl });
+  });
+
+  it('shares one initialize between concurrent calls', async () => {
+    let initializes = 0;
+    const fetchImpl = vi.fn(async (_url, options) => {
+      if (options.method === 'DELETE') return new Response(null, { status: 200 });
+      const body = JSON.parse(options.body);
+      if (body.method === 'initialize') {
+        initializes += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return json({ jsonrpc: '2.0', id: 1, result: {} }, { 'mcp-session-id': 's1' });
+      }
+      return json({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'ok' }] } });
+    });
+
+    await Promise.all([
+      callTool(64342, '/project', 'a', {}, { fetchImpl }),
+      callTool(64342, '/project', 'b', {}, { fetchImpl }),
+    ]);
+    expect(initializes).toBe(1);
+    await closeIdeSession(64342, '/project', { fetchImpl });
   });
 
   it('surfaces HTTP / JSON-RPC errors instead of silently returning undefined', async () => {
@@ -87,7 +138,7 @@ describe('callTool', () => {
       if (body.method === 'initialize') return json({ jsonrpc: '2.0', id: 1, result: {} });
       return new Response('nope', { status: 500 });
     });
-    await expect(callTool(64342, '/project', 'get_project_env', {}, { fetchImpl: httpError }))
+    await expect(callTool(64342, '/project', 'get_project_context', {}, { fetchImpl: httpError }))
       .rejects.toThrow(/HTTP 500/);
 
     const rpcError = vi.fn(async (_url, options) => {
@@ -121,7 +172,7 @@ describe('probeProject', () => {
   const json = (body, headers = {}) =>
     new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json', ...headers } });
 
-  /** 一个会正常应答的端点；`env` 决定 `get_project_env` 回什么。 */
+  /** 一个会正常应答的端点；`env` 决定 `get_project_context` 回什么。 */
   const servingIde = ({ env } = {}) => {
     const calls = [];
     const deletedSessions = [];
@@ -144,13 +195,15 @@ describe('probeProject', () => {
     return { calls, deletedSessions, fetchImpl };
   };
 
-  it('reports the project the IDE says it is serving', async () => {
+  it('reports the project the IDE says it is serving, and keeps the session for reuse', async () => {
     const { fetchImpl, deletedSessions } = servingIde();
     await expect(probeProject(64342, '/project', { fetchImpl })).resolves.toMatchObject({
       state: PROBE_OK,
       projectPath: '/project',
     });
-    // 探测不是长期会话：确认真的把这条 session 关了，而不是只在 README 里写着。
+    // 探测复用会话，不再每次 DELETE —— 每次新建会话都会触发 IDEA 的全量工具注册。
+    expect(deletedSessions).toEqual([]);
+    await closeIdeSession(64342, '/project', { fetchImpl });
     expect(deletedSessions).toEqual(['s1']);
   });
 
@@ -215,7 +268,7 @@ describe('probeProject', () => {
   });
 
   it('gives the project call its own budget instead of the leftover from initialize', async () => {
-    // 回归：两段曾共用一个 AbortController，于是 initialize 的短超时把 get_project_env
+    // 回归：两段曾共用一个 AbortController，于是 initialize 的短超时把 get_project_context
     // 也掐了 —— 冷启动的 IDE 因此永远被读成"这个项目没打开"。
     const fetchImpl = vi.fn(async (_url, options) => {
       const body = JSON.parse(options.body);

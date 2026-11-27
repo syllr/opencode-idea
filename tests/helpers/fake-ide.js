@@ -69,10 +69,14 @@ export function startFakeIde(port = 0) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         const name = message.params?.name;
         let text = toolResults.get(name)
-          ?? (name === 'get_project_env' ? '{"PATH":"","variables":{}}' : '{"modules":[]}');
-        // `get_project_env` 是项目路径的探测通道：默认返回当前 header 的项目，
-        // 已经设置过的结果若缺 `projectPath` 也补上，避免每个测试都手写。
-        if (name === 'get_project_env') {
+          ?? (name === 'get_project_context'
+            ? '{"revision":"fake","unchanged":false,"PATH":"","variables":{},"servers":[],"deployments":[],"problems":[]}'
+            : name === 'get_project_env'
+              ? '{"PATH":"","variables":{}}'
+              : '{"modules":[]}');
+        // `get_project_context` / `get_project_env` 都是项目路径的探测通道：默认返回
+        // 当前 header 的项目，已经设置过的结果若缺 `projectPath` 也补上，避免每个测试都手写。
+        if (name === 'get_project_context' || name === 'get_project_env') {
           try {
             const parsed = JSON.parse(text);
             if (parsed && typeof parsed === 'object' && typeof parsed.projectPath !== 'string') {

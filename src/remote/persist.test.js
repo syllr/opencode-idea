@@ -6,7 +6,7 @@ import {join} from 'node:path';
 
 import {afterAll, describe, expect, it} from 'vitest';
 
-import {remoteConfigPath, syncRemoteConfig, toHostEntry} from './persist.js';
+import {HostsConfigError, mergeIdeDeployments, remoteConfigPath, syncRemoteConfig, toHostEntry, toProjectRelativePath} from './persist.js';
 
 const workDir = mkdtempSync(join(tmpdir(), 'sync-config-'));
 afterAll(() => rmSync(workDir, {recursive: true, force: true}));
@@ -213,5 +213,116 @@ describe('syncRemoteConfig', () => {
         const result = syncRemoteConfig({projectPath, servers: []});
 
         expect(result.syncTargets[0].deployments[0].exclude).toEqual(['node_modules', 'target']);
+    });
+});
+
+
+describe('hosts.json 是目录', () => {
+    it('syncRemoteConfig 给出明确错误而不是 EISDIR', () => {
+        const p = project();
+        mkdirSync(remoteConfigPath(p), {recursive: true});
+        expect(() => syncRemoteConfig({projectPath: p, servers: []})).toThrow(HostsConfigError);
+        expect(() => syncRemoteConfig({projectPath: p, servers: []})).toThrow('是一个目录');
+    });
+});
+
+
+describe('hosts.json 键顺序', () => {
+    it('写回后连接字段在前、deployments 在最后，且不丢未知字段', () => {
+        const dir = project();
+        const file = remoteConfigPath(dir);
+        mkdirSync(join(dir, '.opencode', 'remote-shell'), {recursive: true});
+        writeFileSync(file, JSON.stringify({hosts: {
+            mbp: {
+                deployments: [{name: 'd', localPath: 'a', deployPath: '/srv/d', exclude: []}],
+                password: 'p',
+                username: 'u',
+                port: 22,
+                host: '1.1.1.1',
+                alias: 'mbp',
+                authType: 'PASSWORD',
+                custom: 'keep',
+            },
+        }}, null, 2) + '\n');
+        syncRemoteConfig({projectPath: dir, servers: [{
+            name: 'mbp', host: '1.1.1.1', port: 22, username: 'u', authType: 'PASSWORD', password: 'p',
+        }]});
+        const keys = Object.keys(JSON.parse(readFileSync(file, 'utf8')).hosts.mbp);
+        expect(keys).toEqual([
+            'alias', 'host', 'port', 'username', 'authType', 'password', 'custom', 'deployments',
+        ]);
+    });
+});
+
+
+describe('privateKeyPath 写回', () => {
+    it('IDE 的绝对 key 与 hosts 相对 key 指向同一文件时保留相对写法', () => {
+        const dir = project();
+        const file = remoteConfigPath(dir);
+        mkdirSync(join(dir, '.opencode', 'remote-shell'), {recursive: true});
+        mkdirSync(join(dir, 'keys'), {recursive: true});
+        writeFileSync(join(dir, 'keys', 'id'), 'KEY');
+        writeFileSync(file, JSON.stringify({hosts: {
+            w: {
+                host: '1.1.1.1', port: 22, username: 'u', authType: 'KEY_PAIR',
+                privateKeyPath: 'keys/id',
+            },
+        }}, null, 2) + '\n');
+        syncRemoteConfig({
+            projectPath: dir,
+            servers: [{
+                name: 'w', host: '1.1.1.1', port: 22, username: 'u',
+                authType: 'KEY_PAIR', privateKeyPath: join(dir, 'keys', 'id'),
+            }],
+        });
+        expect(JSON.parse(readFileSync(file, 'utf8')).hosts.w.privateKeyPath).toBe('keys/id');
+    });
+});
+
+
+describe('toProjectRelativePath', () => {
+    const project = '/work/proj';
+    it('项目内绝对路径转相对，仓库用 /', () => {
+        expect(toProjectRelativePath(project, '/work/proj/keys/id')).toBe('keys/id');
+        expect(toProjectRelativePath(project, '/work/proj/.opencode/remote-shell/privatekey/id')).toBe(
+            '.opencode/remote-shell/privatekey/id',
+        );
+    });
+    it('项目外绝对路径保持绝对，相对路径原样', () => {
+        expect(toProjectRelativePath(project, '/home/me/.ssh/id')).toBe('/home/me/.ssh/id');
+        expect(toProjectRelativePath(project, 'keys/id')).toBe('keys/id');
+        expect(toProjectRelativePath(project, '../outside')).toBe('../outside');
+    });
+    it('IDEA 的 $PROJECT_DIR$ 宏按项目根展开', () => {
+        expect(toProjectRelativePath(project, '$PROJECT_DIR$/keys/id')).toBe('keys/id');
+        expect(toProjectRelativePath(project, '$PROJECT_DIR$/.opencode/remote-shell/privatekey/id')).toBe(
+            '.opencode/remote-shell/privatekey/id',
+        );
+    });
+});
+
+
+describe('IDE-only deployment', () => {
+    it('不会自动写回 hosts.json，只报告 orphaned', () => {
+        const dir = project();
+        const file = remoteConfigPath(dir);
+        mkdirSync(join(dir, '.opencode', 'remote-shell'), {recursive: true});
+        const before = JSON.stringify({hosts: {
+            mbp: {host: '1.1.1.1', port: 22, username: 'u', password: 'p', deployments: [
+                {name: 'kept', localPath: 'src', deployPath: '/srv/kept', exclude: []},
+            ]},
+        }}, null, 2) + '\n';
+        writeFileSync(file, before);
+        const result = mergeIdeDeployments({
+            projectPath: dir,
+            deployments: [
+                {name: 'kept', server: 'mbp', localPath: 'src', deployPath: '/srv/kept', exclude: []},
+                {name: 'ide-only', server: 'mbp', localPath: 'src', deployPath: '/srv/ide', exclude: []},
+            ],
+        });
+        expect(result.added).toEqual([]);
+        expect(result.skipped).toEqual(['kept']);
+        expect(result.orphaned).toEqual(['ide-only']);
+        expect(readFileSync(file, 'utf8')).toBe(before);
     });
 });

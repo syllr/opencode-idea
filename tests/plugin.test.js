@@ -122,6 +122,34 @@ async function waitForStable(read, quietMs = 80, timeoutMs = 2000) {
   return last;
 }
 
+/**
+ * 一个最小可用的 tool editor（transform / reload 共用）。
+ *
+ * @param {any} state
+ */
+function editorFor(state) {
+  return (callback) => callback({
+    list: () => Object.keys(state.toolDefinitions).map((id) => ({ id })),
+    get: (id) => {
+      const definition = state.toolDefinitions[id];
+      return definition ? { id, ...definition } : undefined;
+    },
+    add: (definition) => {
+      if (definition && typeof definition.name === 'string') {
+        state.registeredTools[definition.name] = definition;
+      }
+    },
+    update: (id, update) => {
+      const draft = { ...state.toolDefinitions[id] };
+      update(draft);
+      state.toolDefinitions[id] = draft;
+    },
+    remove: (id) => {
+      state.removedTools.push(id);
+    },
+  });
+}
+
 function fakeCtx(options = {}) {
   const {
     toolsReadyAfter = 1,
@@ -166,6 +194,10 @@ function fakeCtx(options = {}) {
     mcpDisposed: 0,
     /** 插件自己注册的工具（remote_*）。 */
     registeredTools: {},
+    /** `editor.remove` 删掉的工具 id（Code Mode 下隐藏工具走注册表）。 */
+    removedTools: [],
+    /** 注册过的 tool transform；`reload` 时重放（模拟真实 OpenCode 的行为）。 */
+    toolTransforms: [],
   };
   return {
     state,
@@ -180,26 +212,12 @@ function fakeCtx(options = {}) {
         reload: async () => {
           state.toolReload += 1;
           state.tools = ideaTools.map((id) => ({ id }));
+          // 真实 OpenCode 会在 reload 时重放所有 transform（Code Mode 下隐藏工具靠它）。
+          for (const callback of state.toolTransforms) editorFor(state)(callback);
         },
         transform: async (callback) => {
-          callback({
-            list: () => Object.keys(state.toolDefinitions).map((id) => ({ id })),
-            get: (id) => {
-              const definition = state.toolDefinitions[id];
-              return definition ? { id, ...definition } : undefined;
-            },
-            add: (definition) => {
-              if (definition && typeof definition.name === 'string') {
-                state.registeredTools[definition.name] = definition;
-              }
-            },
-            update: (id, update) => {
-              const draft = { ...state.toolDefinitions[id] };
-              update(draft);
-              state.toolDefinitions[id] = draft;
-            },
-            remove: () => {},
-          });
+          state.toolTransforms.push(callback);
+          editorFor(state)(callback);
           return { dispose: () => {} };
         },
         hook: async (name, callback) => {
@@ -413,15 +431,21 @@ describe('plugin setup', () => {
     expect(state.mcp).toBe(0);
     expect(state.commands.has('open-in-ide')).toBe(true);
     expect(state.commands.has('delete-in-ide')).toBe(true);
-    expect(state.commands.has('remote-config-sync')).toBe(true);
     expect(state.commands.has('remote-shell')).toBe(true);
-    expect(state.commands.has('remote-deploy')).toBe(true);
+    expect(state.commands.has('docker-deploy')).toBe(true);
     expect(state.commands.has('remote-files')).toBe(true);
+    expect(state.commands.has('run-service')).toBe(true);
+    expect(state.commands.has('run-job')).toBe(true);
+    expect(state.commands.has('run-service-manager')).toBe(true);
+    expect(state.commands.has('run-job-manager')).toBe(true);
+    expect(state.commands.has('run-docker-manager')).toBe(true);
+    expect(state.commands.has('workflow')).toBe(true);
+    expect(state.commands.has('workflow-manager')).toBe(true);
     // The skills are static knowledge and go in as soon as the plugin loads.
     expect([...state.skills.keys()].sort()).toEqual([
-      'idea-run-config-manager',
-      'remote-deployment',
-      'run-job-manager',
+      'remote-file-manager',
+      'run-config-manager',
+      'workflow-manager',
     ]);
 
     // Never marked, so no per-request prompt may mention IDEA. Nothing probes,
@@ -455,8 +479,8 @@ describe('plugin setup', () => {
     expect(state.mcpConfig.config.type).toBe('remote');
     expect(state.mcpConfig.config.url).toContain(`:${fake.port}/stream`);
     expect(state.mcpConfig.config.headers.IJ_MCP_SERVER_PROJECT_PATH).toBe(projectPath);
-    // IDE tools are exposed directly, not through Code Mode.
-    expect(state.mcpConfig.config.codemode).toBe(false);
+    // IDE tools go through Code Mode (`tools.ide.<tool>` inside `execute`).
+    expect(state.mcpConfig.config.codemode).toBe(true);
     // 10-minute cap by default, so a wedged server fails in finite time instead
     // of OpenCode's 12h default.
     expect(state.mcpConfig.config.timeout).toEqual({ execution: 600000 });
@@ -543,7 +567,15 @@ describe('plugin setup', () => {
     // A real `open -a` ends with the project actually open, which is what the
     // "wait until THIS project is served" loop waits for.
     launcher.onOpen = () => fake.setProjectOpen(projectPath, true);
-    const { ctx, state } = fakeCtx({ ports: [fake.port], toolRefreshTimeoutMs: 100 });
+    const { ctx, state } = fakeCtx({
+      ports: [fake.port],
+      toolRefreshTimeoutMs: 100,
+      // 全量跑时端口附近可能有别的测试实例；预算收紧，避免扫描 20 个端口吃掉 5s。
+      mcpProbeTimeoutMs: 1000,
+      mcpStartTimeoutMs: 2000,
+      probeAttemptTimeoutMs: 500,
+      probeRetryBackoffsMs: [10],
+    });
     const cleanup = await plugin.setup(ctx);
 
     openCalls.length = 0;
@@ -654,7 +686,7 @@ describe('plugin setup', () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;
     fake.setToolResult(
-      'get_project_env',
+      'get_project_context',
       JSON.stringify({
         PATH: '/jdk/bin:/node/bin',
         variables: { GOROOT: '/go', VIRTUAL_ENV: '/venv' },
@@ -682,7 +714,7 @@ describe('plugin setup', () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;
     fake.setToolResult(
-      'get_project_env',
+      'get_project_context',
       JSON.stringify({ PATH: '/jdk/bin:/node/bin', variables: {} }),
     );
     const { ctx, state } = fakeCtx({ ports: [fake.port] });
@@ -703,11 +735,11 @@ describe('plugin setup', () => {
   });
 
   it('does not claim connected when the project environment cannot be read', async () => {
-    // 项目本身是打开的（get_project_env 返回 projectPath），但结果里没有
+    // 项目本身是打开的（get_project_context 返回 projectPath），但结果里没有
     // PATH / variables，不能算"环境已就绪"。
     const fake = await startFakeIdeForProject();
     running = fake.server;
-    fake.setToolResult('get_project_env', JSON.stringify({modules: []}));
+    fake.setToolResult('get_project_context', JSON.stringify({modules: []}));
     const { ctx, state } = fakeCtx({ ports: [fake.port] });
     const cleanup = await plugin.setup(ctx);
 
@@ -725,7 +757,7 @@ describe('plugin setup', () => {
     await cleanup();
   });
 
-  it('injects the guidance and strips the hidden tools from every request', async () => {
+  it('injects the guidance and removes the hidden tools from the registry', async () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;
     const { ctx, state } = fakeCtx({ ports: [fake.port] });
@@ -733,29 +765,10 @@ describe('plugin setup', () => {
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
 
+    // Code Mode 下 IDE 工具不在请求快照里，隐藏靠注册表删除。
     const request = {
       system: [],
-      tools: {
-        edit: {},
-        write: {},
-        patch: {},
-        shell: {},
-        ide_read_file: {},
-        ide_git_status: {},
-        ide_execute_tool: {},
-        ide_execute_terminal_command: {},
-        ide_execute_run_configuration: {},
-        ide_xdebug_get_stack: {},
-        ide_recognize_ij_module_kind: {},
-        ide_generate_psi_tree: {},
-        ide_get_python_environment: {},
-        ide_get_repositories: {},
-        ide_create_database_connection: {},
-        ide_execute_sql_query: {},
-        ide_search_text: {},
-        ide_apply_patch: {},
-        ide_create_new_file: {},
-      },
+      tools: { edit: {}, write: {}, patch: {}, shell: {}, execute: {} },
     };
     await state.sessionHook(request);
 
@@ -763,19 +776,9 @@ describe('plugin setup', () => {
     // recovery（有 config 时）+ 统一指引
     expect(system).toHaveLength(2);
     expect(system.every((part) => part.type === 'text')).toBe(true);
-    expect(system[1].text).toContain('ide_');
-    // The native tools survive untouched.
-    for (const name of ['edit', 'write', 'patch', 'shell']) {
-      expect(request.tools).toHaveProperty(name);
-    }
+    // 引导必须按 Code Mode 的调用路径点名工具。
+    expect(system[1].text).toContain('tools.ide.');
 
-    // Version control goes through the native tool, and the router dispatcher is
-    // redundant while every routed tool is exposed directly. The Debugger, Dev
-    // Kit MCP, Inspection KTS MCP and Python Environment MCP groups are hidden as
-    // a whole; the whole Database group is hidden; and plain file SEARCH with a
-    // native equivalent is hidden too. Plain file WRITE is **kept** — writing
-    // through the IDE is what keeps its in-memory copy and the file on disk the
-    // same thing.
     for (const name of [
       'ide_git_status',
       'ide_execute_tool',
@@ -787,29 +790,18 @@ describe('plugin setup', () => {
       'ide_create_database_connection',
       'ide_execute_sql_query',
       'ide_search_text',
-      // `create_new_file` goes through the native `write`.
       'ide_create_new_file',
-      // The IDE terminal does not inherit the project's environment, so it is no
-      // better than the native shell.
       'ide_execute_terminal_command',
+      // 被 list_run_configurations / run_* 取代的内置工具
+      'ide_get_run_configurations',
+      'ide_execute_run_configuration',
     ]) {
-      expect(request.tools).not.toHaveProperty(name);
+      expect(state.removedTools).toContain(name);
     }
 
-    // Kept: `apply_patch` is the only multi-file writer on models that do not
-    // get OpenCode's own `patch` tool (that one is GPT-only). Hiding it left
-    // "same change across a dozen files" with no tool at all, and the model
-    // answered that gap by writing a script that rewrites whole files.
-    expect(request.tools).toHaveProperty('ide_apply_patch');
-    // Kept: it is the only way to read inside a jar or the jrt:// image.
-    expect(request.tools).toHaveProperty('ide_read_file');
-    // Hidden: it waits for the process to EXIT, which never happens for a Remote
-    // Process session — the call hangs and the caller cannot tell success from
-    // failure. `ide_rerun_run_configuration` covers starting, and for job-type
-    // configurations it returns the exit code itself.
-    expect(request.tools).not.toHaveProperty('ide_execute_run_configuration');
-
-    await cleanup();
+    // 保留：`apply_patch` 是部分模型唯一的多文件写入入口；`read_file` 是 jar / jrt 的唯一读法。
+    expect(state.removedTools).not.toContain('ide_apply_patch');
+    expect(state.removedTools).not.toContain('ide_read_file');
   });
 
   it('never probes the endpoint from the request hook', async () => {
@@ -825,15 +817,13 @@ describe('plugin setup', () => {
     // agent-loop step, so it is a pure function of the request: the snapshot
     // OpenCode hands it already says whether the IDEA tools are there.
     const probes = fake.streamRequests();
-    const serving = { system: [], tools: { read: {}, ide_read_file: {}, ide_git_status: {} } };
-    await state.sessionHook(serving);
-    await state.sessionHook({ system: [], tools: { ide_read_file: {} } });
+    await state.sessionHook({ system: [], tools: { read: {}, execute: {} } });
+    await state.sessionHook({ system: [], tools: { execute: {} } });
     expect(fake.streamRequests()).toBe(probes);
 
-    // Not serving after serving: OpenCode's registry has already dropped the IDEA
-    // tools, so a request that carries none IS the "the bridge is gone" case —
-    // and it can happen while the IDE endpoint still answers. The plugin stops
-    // promising tools the model cannot call and heals off the request snapshot.
+    // Not serving after serving: the MCP connection is gone. The plugin stops
+    // promising tools the model cannot call and heals off the connection state.
+    state.mcpServers = [{ name: 'ide', status: { status: 'failed', error: 'down' } }];
     const gone = { system: [], tools: { read: {} } };
     await state.sessionHook(gone);
     // recovery + 远程指引（IDE 断掉不影响它）
@@ -885,10 +875,11 @@ describe('plugin setup', () => {
     // A knob that is always overwritten must not also be advertised, or the
     // model sets it, reasons about it, and is wrong. The schema half and the
     // value half both come from FORCED_ARGUMENTS.
-    const { ctx, state } = fakeCtx();
-    // The prefix comes from the config (root = `ide_`), so a project has to be
-    // connected first for the schema transform to have a target.
-    state.storage.set(`project/${projectPath}`, ideConfig(projectPath));
+    // transform 必须晚于 MCP 的 tool source 注册，所以先真正连一次 IDE：
+    // 项目只有在 /open-in-ide 之后才有工具前缀，schema 覆盖也才有目标。
+    const fake = await startFakeIdeForProject();
+    running = fake.server;
+    const { ctx, state } = fakeCtx({ ports: [fake.port] });
     state.toolDefinitions.ide_build_project = {
       input: {
         type: 'object',
@@ -905,6 +896,7 @@ describe('plugin setup', () => {
     };
 
     const cleanup = await plugin.setup(ctx);
+    await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
 
     const build = state.toolDefinitions.ide_build_project.input;
     expect(build.properties).toEqual({ filesToRebuild: { type: 'array' } });
@@ -1298,7 +1290,7 @@ describe('plugin setup', () => {
     const { ctx, state } = fakeCtx({ ports: [fake.port], toolRefreshTimeoutMs: 100 });
     const cleanup = await plugin.setup(ctx);
     const registered = [...state.skills.keys()].sort();
-    expect(registered).toEqual(['idea-run-config-manager', 'remote-deployment', 'run-job-manager']);
+    expect(registered).toEqual(['remote-file-manager', 'run-config-manager', 'workflow-manager']);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
     expect([...state.skills.keys()].sort()).toEqual(registered);
@@ -1310,7 +1302,7 @@ describe('plugin setup', () => {
   });
 
   it('is silent when feedback is false', async () => {
-    const { ctx, state } = fakeCtx({ openInIde: false, feedback: false });
+    const { ctx, state } = fakeCtx({ ports: [1], mcpProbeTimeoutMs: 10, openInIde: false, feedback: false });
     const cleanup = await plugin.setup(ctx);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
@@ -1483,7 +1475,7 @@ describe('plugin setup', () => {
   it('retries a busy probe instead of recording the whole attempt as a failure', async () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;
-    // 第一次 get_project_env 落在单次尝试的预算之外（IDE 刚起来还在索引），之后正常。
+    // 第一次 get_project_context 落在单次尝试的预算之外（IDE 刚起来还在索引），之后正常。
     let delayed = false;
     fake.setDelay((message) => {
       if (message.method !== 'tools/call' || delayed) return 0;
@@ -1519,7 +1511,7 @@ describe('plugin setup', () => {
 
     await state.sessionHooks.prompt({ sessionID: 's1', prompt: { text: 'hi' } });
     const settled = await waitForStable(() => fake.streamRequests());
-    // 至少探测过一次（initialize + get_project_env），否则下面的"不再增加"毫无意义。
+    // 至少探测过一次（initialize + get_project_context），否则下面的"不再增加"毫无意义。
     expect(settled).toBeGreaterThanOrEqual(2);
 
     // 冷却期内的下一条消息不再打 IDE。没有这一步，五条消息会用同样的预算撞同一堵墙。
@@ -1631,12 +1623,13 @@ describe('plugin setup', () => {
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
     // The session is serving...
-    await state.sessionHooks.context({ system: [], tools: { read: {}, ide_read_file: {} } });
+    await state.sessionHooks.context({ system: [], tools: { read: {} } });
     const served = state.mcp;
 
-    // ...and this request has no ide_* tool at all. No user message is involved:
-    // waiting for one is the gap that left the session dead, because the `prompt`
-    // hook for a message runs BEFORE the request that reveals the loss.
+    // ...and the MCP connection drops. No user message is involved: waiting for
+    // one is the gap that left the session dead, because the `prompt` hook for a
+    // message runs BEFORE the request that reveals the loss.
+    state.mcpServers = [{ name: 'ide', status: { status: 'failed', error: 'down' } }];
     await state.sessionHooks.context({ system: [], tools: { read: {} } });
 
     const deadline = Date.now() + 2000;
@@ -1663,14 +1656,14 @@ describe('plugin setup', () => {
     // 连接是在上一次请求的处理过程中建立的，那一轮的工具快照早就定好了 —— 所以这里
     // "注册过、但本次请求里没有 IDE 工具" 正是线上那种静默无工具的状态：必须自愈，
     // 而不是等人敲 /open-in-ide。
+    state.mcpServers = [{ name: 'ide', status: { status: 'failed', error: 'down' } }];
     const before = state.mcp;
     await state.sessionHook({ system: [], tools: {} });
     await waitFor(() => state.mcp > before);
     expect(state.tools.some((tool) => tool.id?.startsWith('ide_'))).toBe(true);
 
-    const request = { system: [], tools: { read: {}, ide_read_file: {} } };
+    const request = { system: [], tools: { read: {}, execute: {} } };
     await state.sessionHook(request);
-    expect(request.tools).toHaveProperty('ide_read_file');
     expect(request.system).toHaveLength(2);
 
     await cleanup();
@@ -1695,12 +1688,12 @@ describe('远程命令', () => {
     await cleanup();
   });
 
-  it('remote-deploy 走 deploy_remote_process', async () => {
+  it('docker-deploy 走 ide_run_docker', async () => {
     const { ctx, state } = fakeCtx({});
     const cleanup = await plugin.setup(ctx);
 
     // 正文点名的 ide_* 工具不存在时，命令不该把模型引向一个不存在的工具。
-    await state.commands.get('remote-deploy').execute({
+    await state.commands.get('docker-deploy').execute({
       sessionID: 's1',
       prompt: { text: 'aidata-api 上线' },
       delivery: 'steer',
@@ -1708,9 +1701,9 @@ describe('远程命令', () => {
     expect(state.prompts).toHaveLength(1);
     expect(state.prompts[0].metadata.displayText).toContain('/open-in-ide');
 
-    // IDE 接入后工具在册 → 正常注入部署引导。
-    state.tools = [{ id: 'ide_deploy_remote_process' }, { id: 'ide_list_remote_processes' }];
-    await state.commands.get('remote-deploy').execute({
+    // IDE 接入后 MCP 处于 connected → 正常注入部署引导。
+    state.mcpServers = [{ name: 'ide', status: { status: 'connected' } }];
+    await state.commands.get('docker-deploy').execute({
       sessionID: 's1',
       prompt: { text: 'aidata-api 上线' },
       delivery: 'steer',
@@ -1737,26 +1730,4 @@ describe('远程命令', () => {
     await cleanup();
   });
 
-  it('remote-config-sync 在 IDE 不可用时报错并提示先 /open-in-ide', async () => {
-    const { ctx, state } = fakeCtx({ ports: [1], mcpProbeTimeoutMs: 10 });
-    const cleanup = await plugin.setup(ctx);
-
-    await state.commands.get('remote-config-sync').execute({
-      sessionID: 's1',
-      prompt: { text: '' },
-      delivery: 'steer',
-    });
-    expect(state.prompts[0].metadata.displayText).toContain('/open-in-ide');
-
-    // 已接入但 IDE 此刻连不上：同样要把用户指回 /open-in-ide，而不是只报一个端口号。
-    state.storage.set(`project/${projectPath}`, ideConfig(projectPath));
-    await state.commands.get('remote-config-sync').execute({
-      sessionID: 's1',
-      prompt: { text: '' },
-      delivery: 'steer',
-    });
-    expect(state.prompts.at(-1).metadata.displayText).toContain('/open-in-ide');
-
-    await cleanup();
-  });
 });

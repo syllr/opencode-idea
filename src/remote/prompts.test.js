@@ -3,8 +3,8 @@
 import {describe, expect, it} from 'vitest';
 
 import {
-    REMOTE_DEPLOY_DISPLAY,
-    remoteDeployPrompt,
+    DOCKER_DEPLOY_DISPLAY,
+    dockerDeployPrompt,
     remoteFilesPrompt,
     remoteShellPrompt,
 } from './prompts.js';
@@ -12,36 +12,29 @@ import {
 describe('提示词命令', () => {
     it('原样带上用户的要求', () => {
         expect(remoteShellPrompt('mbp 看下磁盘')).toContain('用户本次的要求：mbp 看下磁盘');
-        expect(remoteDeployPrompt('aidata-api 上线')).toContain('用户本次的要求：aidata-api 上线');
+        expect(dockerDeployPrompt('aidata-api 上线')).toContain('用户本次的要求：aidata-api 上线');
         expect(remoteFilesPrompt('mcp-test-project download')).toContain('用户本次的要求：mcp-test-project download');
     });
 
     it('没带参数时不注入用户要求', () => {
         expect(remoteShellPrompt('')).not.toContain('用户本次的要求：');
-        expect(remoteDeployPrompt('   ')).not.toContain('用户本次的要求：');
+        expect(dockerDeployPrompt('   ')).not.toContain('用户本次的要求：');
         expect(remoteFilesPrompt('')).not.toContain('用户本次的要求：');
     });
 });
 
-describe('/remote-deploy 的 IDE 工具名', () => {
-    // IDE 侧 MCP server 注册成 `ide`，OpenCode 用 server 名做前缀 —— 裸名调不到。
-    // 这条是行为契约：提示词里点名的每一个 IDE 工具，都必须带 `ide_` 前缀。
-    const IDE_TOOLS = [
-        'deploy_remote_process',
-        'list_remote_processes',
-        'get_run_configurations',
-        'inspect_run_configuration',
-    ];
-
-    it('只出现带 ide_ 前缀的工具名', () => {
+describe('/docker-deploy 的 Code Mode 工具路径', () => {
+    it('点名的 IDE 工具都走 tools.ide.<name>', () => {
         const text = [
-            remoteDeployPrompt('aidata-api 上线'),
-            remoteDeployPrompt(''),
-            REMOTE_DEPLOY_DISPLAY,
+            dockerDeployPrompt('aidata-api 上线'),
+            dockerDeployPrompt(''),
+            DOCKER_DEPLOY_DISPLAY,
         ].join('\n');
 
-        for (const name of IDE_TOOLS) {
-            expect(text).not.toMatch(new RegExp(`(?<!ide_)${name}`));
+        // Code Mode 下没有 `ide_<tool>` 这种扁平工具：出现就是在推荐一个调不到的名字。
+        expect(text).not.toMatch(/\bide_/);
+        for (const name of ['run_docker', 'list_run_configurations', 'inspect_run_configuration']) {
+            expect(text).toContain(`tools.ide.${name}`);
         }
     });
 });

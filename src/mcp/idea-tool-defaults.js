@@ -237,18 +237,6 @@ it to find out what the user is looking at right now.`,
 
 This is for showing the user a file — it returns no content. Use \`read\` to read one.`,
   },
-  {
-    suffix: 'get_run_configurations',
-    why: '原文很长；且没说"看单个配置全貌"该用 inspect。',
-    description: `Lists the project's run configurations — names plus launch details when the IDE knows them
-(program arguments, working directory, environment).
-
-With \`filePath\` instead, it finds the run points in that file — test methods, main methods, the
-places the IDE shows a Run gutter icon — and returns their line numbers.
-
-To see one configuration in full (options, before-launch steps, raw XML, history), use
-\`inspect_run_configuration\`.`,
-  },
 ];
 
 /** 由前缀集合拼出这张表涉及的**全部**真实工具名。 */

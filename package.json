@@ -22,7 +22,6 @@
     "src/remote/hosts.js",
     "src/remote/persist.js",
     "src/remote/prompts.js",
-    "src/remote/sftp.js",
     "src/remote/ssh.js",
     "src/remote/tools.js",
     "src/skill/loader.js",

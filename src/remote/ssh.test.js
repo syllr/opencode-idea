@@ -5,18 +5,80 @@ import {EventEmitter} from 'node:events';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {
+    POOL_IDLE_MS,
     TerminalText,
+    acquireConnection,
+    closePooledConnections,
     createRemoteRun,
     describeSshError,
+    encodeExecCommand,
     expandTilde,
+    powershellQuote,
     shellQuote,
     withWorkingDirectory,
 } from './ssh.js';
+
+describe('acquireConnection', () => {
+    afterEach(() => {
+        closePooledConnections();
+        vi.useRealTimers();
+    });
+
+    const server = {username: 'root', host: 'example', port: 22};
+    const fakeConn = () => {
+        const conn = new EventEmitter();
+        conn.end = vi.fn();
+        return conn;
+    };
+
+    it('同一个 server 空闲窗口内复用同一条连接', async () => {
+        const conn = fakeConn();
+        const connectImpl = vi.fn(async () => conn);
+        const first = await acquireConnection(server, connectImpl);
+        const second = await acquireConnection(server, connectImpl);
+        expect(connectImpl).toHaveBeenCalledTimes(1);
+        expect(first.conn).toBe(conn);
+        expect(second.conn).toBe(conn);
+        first.release();
+        second.release();
+    });
+
+    it('最后一个引用释放后经过空闲窗口才关闭', async () => {
+        vi.useFakeTimers();
+        const conn = fakeConn();
+        const lease = await acquireConnection(server, async () => conn);
+        lease.release();
+        expect(conn.end).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(POOL_IDLE_MS);
+        expect(conn.end).toHaveBeenCalledTimes(1);
+    });
+
+    it('连接自己关闭后不再复用，下一次重新建连', async () => {
+        const firstConn = fakeConn();
+        const secondConn = fakeConn();
+        const connectImpl = vi.fn()
+            .mockResolvedValueOnce(firstConn)
+            .mockResolvedValueOnce(secondConn);
+        const first = await acquireConnection(server, connectImpl);
+        first.release();
+        firstConn.emit('close');
+        const second = await acquireConnection(server, connectImpl);
+        expect(connectImpl).toHaveBeenCalledTimes(2);
+        expect(second.conn).toBe(secondConn);
+        second.release();
+    });
+});
 
 describe('shellQuote', () => {
     it('包住单引号并在内部转义', () => {
         expect(shellQuote('/data/app')).toBe("'/data/app'");
         expect(shellQuote("it's")).toBe(`'it'\\''s'`);
+    });
+});
+
+describe('powershellQuote', () => {
+    it('单引号翻倍转义', () => {
+        expect(powershellQuote("C:\\it's")).toBe("'C:\\it''s'");
     });
 });
 
@@ -33,6 +95,32 @@ describe('withWorkingDirectory', () => {
     it('~ 展开成远程 $HOME，而不是字面量 ~', () => {
         expect(withWorkingDirectory('ls', '~')).toBe('cd "$HOME" && ls');
         expect(withWorkingDirectory('ls', '~/app')).toBe('cd "$HOME"/\'app\' && ls');
+    });
+
+    it('powershell 用 Set-Location + 分号', () => {
+        expect(withWorkingDirectory('ls', 'C:\\data', 'powershell'))
+            .toBe("Set-Location -LiteralPath 'C:\\data' -ErrorAction Stop; ls");
+        expect(withWorkingDirectory('ls', '~', 'powershell'))
+            .toBe('Set-Location -LiteralPath $HOME -ErrorAction Stop; ls');
+        expect(withWorkingDirectory('ls', '~/app', 'powershell'))
+            .toBe("Set-Location -LiteralPath (Join-Path $HOME 'app') -ErrorAction Stop; ls");
+    });
+});
+
+describe('encodeExecCommand', () => {
+    it('posix 用 sh 解码', () => {
+        const text = encodeExecCommand('echo hi');
+        expect(text).toContain(`printf '%s' '${Buffer.from('echo hi', 'utf8').toString('base64')}' | base64 -d | sh`);
+    });
+
+    it('powershell 固定输出编码、按脚本执行并透传退出码', () => {
+        const text = encodeExecCommand('echo hi', 'powershell');
+        expect(text).toContain('[Console]::OutputEncoding=[Text.Encoding]::UTF8');
+        expect(text).toContain('[Convert]::FromBase64String(');
+        expect(text).toContain('Invoke-Expression');
+        expect(text).toContain('$__err0=$Error.Count');
+        expect(text).toContain('if ($Error.Count -gt $__err0) { exit 1 }');
+        expect(text).not.toContain('| sh');
     });
 });
 
@@ -83,6 +171,25 @@ describe('TerminalText', () => {
         expect(text.flushLine()).toBe('99%');
         expect(text.write(Buffer.from('\n', 'utf8'))).toBe('\n');
     });
+
+    it('CRLF 换行不会被 \\r 当成覆盖而清空整行', () => {
+        const text = new TerminalText();
+        expect(text.write(Buffer.from('HELLO\r\nWORLD\r\n', 'utf8'))).toBe('HELLO\nWORLD\n');
+    });
+
+    it('跨 chunk 的 CRLF 也不丢内容', () => {
+        const text = new TerminalText();
+        let out = text.write(Buffer.from('HELLO\r', 'utf8'));
+        out += text.write(Buffer.from('\nWORLD\r\n', 'utf8'));
+        expect(out).toBe('HELLO\nWORLD\n');
+    });
+
+    it('跨 chunk 的孤立 \\r 仍按行内覆盖处理', () => {
+        const text = new TerminalText();
+        expect(text.write(Buffer.from('10%\r', 'utf8'))).toBe('');
+        expect(text.write(Buffer.from('50%', 'utf8'))).toBe('');
+        expect(text.flushLine()).toBe('50%');
+    });
 });
 
 describe('createRemoteRun', () => {
@@ -125,5 +232,14 @@ describe('createRemoteRun', () => {
         expect(run.done).toBe(true);
         expect(run.take()).toBe('done\n');
         vi.useRealTimers();
+    });
+});
+
+
+describe('输出清洗', () => {
+    it('去掉 NUL 字节', () => {
+        const sink = new TerminalText();
+        const text = sink.write(Buffer.from('a\0b\n'));
+        expect(text).toBe('ab\n');
     });
 });

@@ -1,17 +1,23 @@
-// `/remote-config-sync`：把 IDE 的 SSH 配置与项目 `hosts.json` 做双向对齐。
+// hosts.json ↔ IDE 的持久化：连接字段写回 + deployment 合并。
 //
 // 方向：
 //
 //   server     IDE → hosts.json   连接信息与凭据写回；alias / deployments / exclude 等字段不动
-//   deployment hosts.json → IDE   由 plugin.js 调 IDE 的 `sync_deployments`（这个文件只产出清单）
+//   deployment 单向               hosts.json 是唯一事实源 → plugin.js 调 `sync_deployments` 推 IDE；
+//                                 IDE 有 hosts 无 → 只报告，不自动导入（否则删了会被写回）
 //
 // 为什么 server 只写连接字段：hosts.json 里的 deployment / exclude 是用户维护的，
 // IDE 不提供这些信息，整条覆盖会把它们冲掉。
 
-import {copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs';
 
-import {assertDeploymentLocalPath} from './hosts.js';
-import {join} from 'node:path';
+import {
+    assertAbsoluteDeployPath,
+    assertDeploymentLocalPath,
+    isAbsoluteAnyOs,
+    resolveProjectRelative,
+} from './hosts.js';
+import {join, relative, resolve} from 'node:path';
 
 /** hosts.json 本身不合法：调用方应停止自动写回，等用户修文件。 */
 export class HostsConfigError extends Error {
@@ -32,6 +38,77 @@ export function remoteConfigPath(projectPath) {
 }
 
 /**
+ * 读一份 hosts.json 文本（去 BOM）。
+ *
+ * 路径存在但是**目录**时给出明确错误：直接 `readFileSync` 会抛 EISDIR，
+ * 上层只能看到「不是合法 JSON」这种误导性的文案。
+ *
+ * @param {string} file
+ * @returns {string}
+ */
+function readHostsText(file) {
+    if (!existsSync(file)) return '';
+    if (statSync(file).isDirectory()) {
+        throw new HostsConfigError(`${file} 是一个目录，不是文件。`);
+    }
+    return readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+}
+
+/** hosts.json 条目的规范键顺序：连接字段在前，deployment / exclude 在后。 */
+const HOST_ENTRY_ORDER = [
+    'alias', 'host', 'port', 'username', 'authType',
+    'password', 'passphrase', 'privateKeyPath',
+    'shell', 'dockerCommand', 'connectTimeoutMs',
+    'exclude', 'deployments',
+];
+
+/**
+ * 按固定顺序重排一条 server 条目；未知字段保持原相对顺序放到最后。
+ *
+ * 不这么做的话，`{...previous}` 会让键顺序取决于「先写的是凭据还是 deployment」，
+ * 同一个文件里不同 host 看起来会不一致。
+ *
+ * @param {Record<string, unknown>} entry
+ * @returns {Record<string, unknown>}
+ */
+export function orderHostEntry(entry) {
+    const ordered = {};
+    for (const key of HOST_ENTRY_ORDER) {
+        // deployments 永远放最后：它通常最长，放中间会让文件很难扫。
+        if (key !== 'deployments' && Object.hasOwn(entry, key)) ordered[key] = entry[key];
+    }
+    for (const [key, value] of Object.entries(entry)) {
+        if (!Object.hasOwn(ordered, key) && key !== 'deployments') ordered[key] = value;
+    }
+    if (Object.hasOwn(entry, 'deployments')) ordered.deployments = entry.deployments;
+    return ordered;
+}
+
+/**
+ * 本地绝对路径 → 项目内相对路径（仓库里统一 `/`）。
+ *
+ * 只用于**本地**路径（私钥、deployment 的 localPath）；远端 deployPath 不适用。
+ * - 不在项目内：原样返回绝对路径
+ * - IDEA 的 `$PROJECT_DIR$/...` 宏：按项目根展开
+ * - 已经是相对路径：原样返回
+ *
+ * @param {string | undefined} projectPath
+ * @param {string} value
+ * @returns {string}
+ */
+export function toProjectRelativePath(projectPath, value) {
+    if (!projectPath || typeof value !== 'string' || value === '') return value;
+    let path = value;
+    if (path.startsWith('$PROJECT_DIR$/')) path = path.slice('$PROJECT_DIR$/'.length);
+    if (!isAbsoluteAnyOs(path)) return path;
+    const base = resolve(projectPath);
+    const absolute = resolve(path);
+    const rel = relative(base, absolute);
+    if (!rel || rel === '' || rel.startsWith('..') || isAbsoluteAnyOs(rel)) return value;
+    return rel.replace(/\\/g, '/');
+}
+
+/**
  * 一条 `RemoteServer` + 已有的 hosts.json 条目 → 新条目。
  *
  * 只覆盖连接字段；`alias` 只在没有时补，deployments / exclude 等字段原样保留。
@@ -39,7 +116,7 @@ export function remoteConfigPath(projectPath) {
  * @param {import('./hosts.js').RemoteServer} server
  * @param {Record<string, unknown>} [previous]
  */
-export function toHostEntry(server, previous = {}) {
+export function toHostEntry(server, previous = {}, projectPath) {
     /** @type {Record<string, unknown>} */
     const entry = {...previous};
 
@@ -63,7 +140,10 @@ export function toHostEntry(server, previous = {}) {
         if (server.password) entry.password = server.password;
         delete entry.privateKeyPath;
     } else if (authType === 'KEY_PAIR') {
-        if (server.privateKeyPath) entry.privateKeyPath = server.privateKeyPath;
+        // IDE 是凭据来源；项目内的绝对路径转成相对路径再写回，仓库换台机器也能直接用。
+        if (server.privateKeyPath) {
+            entry.privateKeyPath = toProjectRelativePath(projectPath, server.privateKeyPath);
+        }
         if (server.passphrase) entry.passphrase = server.passphrase;
         delete entry.password;
     } else {
@@ -98,7 +178,7 @@ export function syncRemoteConfig({projectPath, servers}) {
     const dir = remoteConfigDir(projectPath);
     const file = remoteConfigPath(projectPath);
 
-    const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    const text = readHostsText(file);
     /** @type {Record<string, unknown>} */
     let document = {hosts: {}};
     if (text.trim() !== '') {
@@ -137,12 +217,15 @@ export function syncRemoteConfig({projectPath, servers}) {
         const previous = /** @type {Record<string, unknown>} */ (next[server.name] ?? {});
         if (next[server.name]) updated += 1;
         else added += 1;
-        next[server.name] = toHostEntry(server, previous);
+        next[server.name] = toHostEntry(server, previous, projectPath);
     }
     const ideNames = new Set(servers.map((server) => server.name));
     const kept = Object.keys(existing).filter((name) => !ideNames.has(name)).length;
 
-    const nextDocument = {...document, hosts: next};
+    const orderedHosts = Object.fromEntries(
+        Object.entries(next).map(([name, entry]) => [name, orderHostEntry(entry)]),
+    );
+    const nextDocument = {...document, hosts: orderedHosts};
     const serialized = `${JSON.stringify(nextDocument, null, 2)}\n`;
     // 内容没变就不落盘：写回会刷新 mtime，进而让指纹对账自己再次触发。
     const changed = text !== serialized && !(text === '' && Object.keys(next).length === 0);
@@ -154,7 +237,7 @@ export function syncRemoteConfig({projectPath, servers}) {
     const syncTargets = [];
     const invalid = [];
     let deploymentCount = 0;
-    for (const [serverName, raw] of Object.entries(next)) {
+    for (const [serverName, raw] of Object.entries(orderedHosts)) {
         const entry = /** @type {Record<string, unknown>} */ (raw ?? {});
         const deployments = Array.isArray(entry.deployments) ? entry.deployments : [];
         const serverExclude = Array.isArray(entry.exclude)
@@ -174,7 +257,7 @@ export function syncRemoteConfig({projectPath, servers}) {
                 ? record.exclude.filter((item) => typeof item === 'string')
                 : [];
             // IDE 的 Deployment 面板只认 deployment 级 excludes；server 级是在这里
-            // 合并进去的，否则 remote_upload 排除了、IDE Deploy 却没排除。
+            // 合并进去的，否则 IDE 的上传排除了、同步回来的 hosts.json 却没排除。
             const mergedExclude = [...new Set([...serverExclude, ...exclude])];
             const parsed = {name, localPath, deployPath, exclude: mergedExclude};
             // 项目级 hosts.json 跟着仓库走：只允许相对路径，否则换台电脑就传错目录。
@@ -216,6 +299,78 @@ export function syncRemoteConfig({projectPath, servers}) {
  * @param {string} file
  * @param {unknown} value
  */
+/**
+ * 检查 IDE Deployment 面板里哪些条目**不在** hosts.json 里。
+ *
+ * **Deployment 的唯一事实源是 hosts.json**：IDE 只是投影，这里只报告“IDE 有、配置没有”，
+ * **不会自动导入**。否则用户在 hosts.json 里删掉一条，下一轮又会被 IDE 写回来。
+ *
+ * 要保留 IDE 里手工建的条目：把它按同样的格式写进 hosts.json（server 必须已存在）；
+ * 要删除：先在 hosts.json 删，再在 IDE 的 Deployment 面板删。
+ *
+ * @param {{
+ *   projectPath: string,
+ *   deployments: ReadonlyArray<Record<string, unknown>>,
+ * }} options
+ * @returns {{ added: string[], skipped: string[], orphaned: string[], problems: string[], changed: boolean }}
+ */
+export function mergeIdeDeployments({projectPath, deployments}) {
+    const file = remoteConfigPath(projectPath);
+    const text = readHostsText(file);
+    /** @type {Record<string, unknown>} */
+    let document = {hosts: {}};
+    if (text.trim() !== '') {
+        try {
+            document = JSON.parse(text);
+        } catch (error) {
+            // 和 syncRemoteConfig 一样先留一份 .bad，避免用户改坏后再也找不回原内容。
+            const target = `${file}.bad`;
+            try {
+                copyFileSync(file, target);
+            } catch {
+                // 备份失败不改变「拒绝覆盖」的行为
+            }
+            throw new HostsConfigError(
+                `${file} 不是合法 JSON（已备份到 ${target}，未覆盖）：` +
+                (error instanceof Error ? error.message : String(error)),
+            );
+        }
+        if (!document || typeof document !== 'object' || Array.isArray(document)) {
+            throw new HostsConfigError(`${file} 顶层必须是对象（未覆盖）。`);
+        }
+        if (!document.hosts || typeof document.hosts !== 'object' || Array.isArray(document.hosts)) {
+            throw new HostsConfigError(`${file} 缺少 hosts 对象（未覆盖）。`);
+        }
+    }
+
+    /** @type {Set<string>} */
+    const existing = new Set();
+    for (const entry of Object.values(/** @type {Record<string, unknown>} */ (document.hosts ?? {}))) {
+        if (!entry || typeof entry !== 'object') continue;
+        const list = /** @type {Record<string, unknown>} */ (entry).deployments;
+        if (!Array.isArray(list)) continue;
+        for (const deployment of list) {
+            if (deployment && typeof deployment === 'object') {
+                const name = /** @type {Record<string, unknown>} */ (deployment).name;
+                if (typeof name === 'string' && name.trim() !== '') existing.add(name.trim());
+            }
+        }
+    }
+
+    const skipped = [];
+    const orphaned = [];
+    for (const item of deployments) {
+        if (!item || typeof item !== 'object') continue;
+        const name = /** @type {Record<string, unknown>} */ (item).name;
+        if (typeof name !== 'string' || name.trim() === '') continue;
+        const trimmed = name.trim();
+        if (existing.has(trimmed)) skipped.push(trimmed);
+        else orphaned.push(trimmed);
+    }
+
+    return {added: [], skipped, orphaned, problems: [], changed: false};
+}
+
 export function writeJsonAtomic(file, value) {
     const temporary = `${file}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');

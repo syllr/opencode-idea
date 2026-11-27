@@ -106,7 +106,7 @@ describe('appendIdeStructuredOutput', () => {
     // 这正是「工具返回了 history[].logFile,模型却说看不到」的根因:
     // 模型只收到 content,structuredContent 被 OpenCode 的 MCP client 丢进了 output。
     const result = ideResult('aidata@mbp (Remote Process): stored in .run/', {
-      configurationName: 'aidata@mbp',
+      runConfig: 'aidata@mbp',
       history: [{ logFile: '/tmp/a.log', exitCode: 0 }],
     });
 

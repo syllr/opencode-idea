@@ -9,8 +9,8 @@
 // 这个文件只做**纯数据**的事：读文件、校验形状、合并。调 IDE 取凭据在 `plugin.js`
 // 里（那里才拿得到端口和项目路径），SSH 连接在 `ssh.js` 里。
 
-import {existsSync, readFileSync} from 'node:fs';
-import {isAbsolute, resolve} from 'node:path';
+import {existsSync, readFileSync, statSync} from 'node:fs';
+import {dirname, isAbsolute, resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 
@@ -33,6 +33,8 @@ export function projectHostsPath(projectPath) {
  *   password?: string,
  *   passphrase?: string,
  *   privateKeyPath?: string,
+ *   // 远端命令方言。不写就是 posix；Windows 机器写 powershell。
+ *   shell?: 'posix' | 'powershell',
  *   dockerCommand?: string,
  *   exclude?: string[],
  *   deployments: Array<{
@@ -70,9 +72,13 @@ export function readHostsFile(path, source) {
  */
 export function readHostsFileReport(path, source) {
     if (!existsSync(path)) return {servers: []};
+    if (statSync(path).isDirectory()) {
+        return {servers: [], error: `${path} 是一个目录，不是文件。`};
+    }
     let parsed;
     try {
-        parsed = JSON.parse(readFileSync(path, 'utf8'));
+        // Windows 记事本保存 UTF-8 时经常带 BOM；JSON.parse 不认它。
+        parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
     } catch (error) {
         return {
             servers: [],
@@ -84,12 +90,31 @@ export function readHostsFileReport(path, source) {
         return {servers: [], error: `${path} 缺少 hosts 对象。`};
     }
 
+    // 项目级 hosts.json 位于 `<project>/.opencode/remote-shell/hosts.json`：
+    // 相对 `privateKeyPath` 以项目根为基准，仓库换台机器也能直接用。
+    const basePath = source === 'project' ? dirname(dirname(dirname(path))) : undefined;
     const servers = [];
     for (const [name, entry] of Object.entries(hosts)) {
-        const server = toServer(name, entry, source);
+        const server = toServer(name, entry, source, basePath);
         if (server) servers.push(server);
     }
     return {servers};
+}
+
+/** 是否是「任何一种 OS 认识」的绝对路径：POSIX `/`、Windows 盘符、UNC。 */
+export function isAbsoluteAnyOs(value) {
+    return isAbsolute(value)
+        || /^[A-Za-z]:[\\/]/.test(value)
+        || value.startsWith('\\\\')
+        || value.startsWith('//');
+}
+
+/**
+ * 项目内相对路径：仓库里统一用 `/`，`\` 视作分隔符（Windows 用户手写也能用）。
+ * 解析结果交给本机 `path.resolve`，因此三平台都能落到各自的绝对路径。
+ */
+export function resolveProjectRelative(basePath, value) {
+    return resolve(basePath, value.replace(/\\/g, '/'));
 }
 
 /**
@@ -100,7 +125,7 @@ export function readHostsFileReport(path, source) {
  * @param {'ide' | 'project' | 'global'} source
  * @returns {RemoteServer | undefined}
  */
-function toServer(name, entry, source) {
+function toServer(name, entry, source, basePath) {
     if (!entry || typeof entry !== 'object') return undefined;
     const record = /** @type {Record<string, unknown>} */ (entry);
     const host = typeof record.host === 'string' ? record.host.trim() : '';
@@ -116,15 +141,31 @@ function toServer(name, entry, source) {
     if (alias && alias !== name) server.alias = alias;
     if (host) server.host = host;
     if (username) server.username = username;
-    if (typeof record.port === 'number' && Number.isFinite(record.port) && record.port > 0) {
-        server.port = record.port;
+    // 数字字符串（`"2222"`）也接受：JSON 里手写端口很容易写成字符串，
+    // 静默回落到 22 会连到错误的机器上。
+    const rawPort = typeof record.port === 'number'
+        ? record.port
+        : typeof record.port === 'string' && record.port.trim() !== ''
+            ? Number(record.port)
+            : Number.NaN;
+    if (Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535) {
+        server.port = rawPort;
     }
     const password = stringOrUndefined(record.password);
     if (password) server.password = password;
     const passphrase = stringOrUndefined(record.passphrase);
     if (passphrase) server.passphrase = passphrase;
     const privateKeyPath = stringOrUndefined(record.privateKeyPath);
-    if (privateKeyPath) server.privateKeyPath = privateKeyPath;
+    if (privateKeyPath) {
+        // 绝对路径（含 `~`）原样保留；项目级相对路径按项目根解析。
+        // 全局配置里的相对路径没有明确基准，维持原样（调用方应写绝对路径）。
+        server.privateKeyPath = source === 'project' && basePath
+            && !isAbsoluteAnyOs(privateKeyPath)
+            && privateKeyPath !== '~'
+            && !privateKeyPath.startsWith('~/')
+            ? resolveProjectRelative(basePath, privateKeyPath)
+            : privateKeyPath;
+    }
     // `authType` 可以不写：有密码就是 PASSWORD，有私钥就是 KEY_PAIR。两者都没有时
     // 不推断成 OPEN_SSH —— 那可能是“凭据缺失”，直接报错比悄悄尝试 agent 更清楚；
     // 用 ssh-agent 的机器请显式写 `"authType": "OPEN_SSH"`。只补 mapping 的条目
@@ -139,16 +180,85 @@ function toServer(name, entry, source) {
                     : undefined
             : undefined);
     if (authType) server.authType = authType;
+    const shell = normalizeShell(record.shell);
+    if (shell) server.shell = shell;
     const dockerCommand = stringOrUndefined(record.dockerCommand);
     if (dockerCommand) server.dockerCommand = dockerCommand;
+    if (typeof record.connectTimeoutMs === 'number' && Number.isFinite(record.connectTimeoutMs) && record.connectTimeoutMs > 0) {
+        server.connectTimeoutMs = record.connectTimeoutMs;
+    }
     const exclude = parseExclude(record.exclude);
     if (exclude.length > 0) server.exclude = exclude;
     return server;
 }
 
+/**
+ * 远端 deployPath 归一：反斜杠转 `/`，Windows 盘符路径补前导 `/`。
+ *
+ * IDEA 的 Deployment（commons-vfs2）只把 `/` 开头当绝对路径，`C:/x` 会被当成相对路径
+ * 拼到家目录后面；而 `/C:/x` 在 IDEA 与 OpenSSH for Windows 的 sftp-server 里都等价于
+ * `C:\x`。所以两边共用的写法是 `/C:/x`，用户写 `C:\x` 或 `C:/x` 都归一到这里。
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function normalizeDeployPath(value) {
+    const raw = value.trim().replace(/\\/g, '/');
+    // UNC（`\\server\share` → `//server/share`）必须原样留给校验去拒绝，不能被折叠成 `/server/share`。
+    if (raw.startsWith('//')) return raw;
+    const slash = raw.replace(/\/{2,}/g, '/');
+    // 盘符根（`/C:/`、`C:`）保持原样让校验去拒绝；不能 trim 成 `/C:` 当成普通绝对路径。
+    if (/^\/?[A-Za-z]:\/?$/.test(slash)) {
+        return `/${slash.replace(/^\/?/, '').replace(/\/?$/, '/')}`;
+    }
+    const absolute = slash.startsWith('/');
+    // `.` 段（`/srv/./app`、`/srv/app/.`）等价于没有它；保留它会让前缀比较不稳定。
+    const parts = slash.split('/').filter((part) => part !== '' && part !== '.');
+    let normalized = (absolute ? '/' : '') + parts.join('/');
+    if (!normalized) normalized = absolute ? '/' : '';
+    if (!/^[A-Za-z]:\//.test(normalized) && /^\/?[A-Za-z]:$/.test(normalized)) {
+        // 盘符根本身（`/C:`、`C:`）补成 `/C:/`，让校验按「根目录」拒绝。
+        normalized = `/${normalized.replace(/^\/?/, '')}/`;
+    }
+    return /^[A-Za-z]:\//.test(normalized) ? `/${normalized}` : normalized;
+}
+
+/**
+ * 远端 deployPath：归一后必须是绝对路径。POSIX 写 `/srv/app`，Windows 写 `/C:/app`
+ * （`C:/app` 与 `C:\app` 也会被归一成 `/C:/app`）。
+ */
+export function assertAbsoluteDeployPath(name, raw) {
+    const value = normalizeDeployPath(raw);
+    if (
+        !value.startsWith('/')
+        || value.startsWith('//')
+        || value === '/'
+        || /^\/[A-Za-z]:\/$/.test(value)
+        || value.split('/').includes('..')
+    ) {
+        throw new Error(
+            `deployment "${name}" 的 deployPath 必须是远端绝对路径（POSIX 用 /srv/app，Windows 用 /C:/app）：${raw}`,
+        );
+    }
+    return value;
+}
+
 /** @param {unknown} value */
 function stringOrUndefined(value) {
     return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+
+/**
+ * 远端命令方言。只认 `powershell`；不写、写 `posix` 或写别的值都按 POSIX 处理 ——
+ * 未知值不报错，避免一处拼写错误就把整台机器从列表里抹掉。
+ *
+ * @param {unknown} value
+ * @returns {'powershell' | undefined}
+ */
+function normalizeShell(value) {
+    return typeof value === 'string' && value.trim().toLowerCase() === 'powershell'
+        ? 'powershell'
+        : undefined;
 }
 
 /**
@@ -176,6 +286,12 @@ export function parseExclude(raw) {
  */
 export function assertExcludePatterns(patterns) {
     for (const pattern of patterns) {
+        const normalized = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
+        if (normalized === '' || normalized === '.') {
+            throw new Error(
+                `exclude 不能是 "." 或空字符串："${pattern}"。要排除整个目录请写目录名，例如 "dist"。`,
+            );
+        }
         if (/[*?]/.test(pattern)) {
             throw new Error(
                 `exclude 不支持通配符："${pattern}"。写具体路径，例如 "logs/app.log" 或整个目录 "logs"。`,
@@ -195,7 +311,12 @@ export function assertExcludePatterns(patterns) {
 export function isExcluded(relative, patterns) {
     if (patterns.length === 0) return false;
     const path = relative.replace(/^\.\//, '').replace(/\/+$/, '');
-    return patterns.some((pattern) => path === pattern || path.startsWith(`${pattern}/`));
+    return patterns.some((raw) => {
+        // `a/` / `./a` 和 `a` 是同一个排除目标；不归一的话目录前缀永远匹配不到。
+        const pattern = raw.replace(/^\.\//, '').replace(/\/+$/, '');
+        if (!pattern) return false;
+        return path === pattern || path.startsWith(`${pattern}/`);
+    });
 }
 
 /**
@@ -217,7 +338,9 @@ function parseDeployments(raw, source) {
         const record = /** @type {Record<string, unknown>} */ (entry);
         const name = typeof record.name === 'string' ? record.name.trim() : '';
         const localPath = typeof record.localPath === 'string' ? record.localPath.trim() : '';
-        const deployPath = typeof record.deployPath === 'string' ? record.deployPath.trim() : '';
+        const deployPath = typeof record.deployPath === 'string'
+            ? normalizeDeployPath(record.deployPath)
+            : '';
         if (!name || !localPath || !deployPath) return [];
         /** @type {{ name: string, localPath: string, deployPath: string, exclude?: string[], source: 'ide' | 'project' | 'global' }} */
         const deployment = {name, localPath, deployPath, source};
@@ -286,14 +409,10 @@ export function assertDeploymentLocalPath(source, deployment) {
             `全局配置里 deployment "${name}" 的 localPath 必须是绝对路径：${localPath}`,
         );
     }
-    // 远端是 Linux / macOS：只接受 POSIX 绝对路径，不转换成 Windows 形式。
+    // 远端 deployPath：POSIX 绝对路径，或 Windows 盘符路径（归一成 `/C:/app`）。
+    // 必须 `/` 开头：IDEA 的 Deployment（commons-vfs2）只把 `/` 开头当绝对路径。
     if (typeof rawDeployPath === 'string') {
-        const value = rawDeployPath.trim();
-        if (!value.startsWith('/') || value.includes('\\') || value === '/' || value.split('/').includes('..')) {
-            throw new Error(
-                `deployment "${name}" 的 deployPath 必须是远端绝对路径（/srv/app）：${rawDeployPath}`,
-            );
-        }
+        assertAbsoluteDeployPath(name, rawDeployPath);
     }
 }
 
@@ -340,18 +459,19 @@ export function collectDeployments(servers) {
  * @returns {Array<{ name: string, servers: string[] }>}
  */
 export function deploymentConflicts(servers) {
-    /** @type {Map<string, string[]>} */
+    /** @type {Map<string, {servers: string[], count: number}>} */
     const byName = new Map();
     for (const server of servers) {
         for (const deployment of server.deployments ?? []) {
-            const owners = byName.get(deployment.name) ?? [];
-            owners.push(server.name);
-            byName.set(deployment.name, owners);
+            const entry = byName.get(deployment.name) ?? {servers: [], count: 0};
+            if (!entry.servers.includes(server.name)) entry.servers.push(server.name);
+            entry.count += 1;
+            byName.set(deployment.name, entry);
         }
     }
     return [...byName.entries()]
-        .filter(([, owners]) => owners.length > 1)
-        .map(([name, owners]) => ({name, servers: owners}));
+        .filter(([, entry]) => entry.count > 1)
+        .map(([name, entry]) => ({name, servers: entry.servers, count: entry.count}));
 }
 
 /**

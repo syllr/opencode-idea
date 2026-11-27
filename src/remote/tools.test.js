@@ -1,4 +1,4 @@
-// remote_exec 的编排测试：缓存、未命中全量刷新、IDE 不可用时的降级。
+// remote_shell 的编排测试：缓存、未命中全量刷新、IDE 不可用时的降级。
 //
 // 真正的 SSH 连接不在单测里跑 —— 这里只验证"用哪一份服务器列表"。
 
@@ -10,10 +10,9 @@ import {afterAll, describe, expect, it} from 'vitest';
 
 import {
     createRemoteToolset,
-    remoteDownloadTool,
-    remoteExecTool,
+    remoteShellTool,
     remoteListServersTool,
-    remoteUploadTool,
+    serverListText,
     truncateOutput,
 } from './tools.js';
 
@@ -118,14 +117,14 @@ describe('createRemoteToolset', () => {
 });
 
 describe('工具定义', () => {
-    it('remote_exec / remote_list_servers 的 schema', () => {
+    it('remote_shell / remote_list_servers 的 schema', () => {
         const toolset = createRemoteToolset({
             projectPath: workDir,
             globalHostsPath: join(workDir, 'none.json'),
             fetchIdeServers: async () => [],
         });
-        const exec = remoteExecTool(toolset);
-        expect(exec.name).toBe('remote_exec');
+        const exec = remoteShellTool(toolset);
+        expect(exec.name).toBe('remote_shell');
         // server 可选：不传就返回机器列表
         expect(exec.input.required).toEqual([]);
 
@@ -133,7 +132,7 @@ describe('工具定义', () => {
         expect(list.name).toBe('remote_list_servers');
     });
 
-    it('四个远程工具都不接受未声明的参数', () => {
+    it('两个远程工具都不接受未声明的参数', () => {
         // 模型按别的工具的习惯补参数（比如 shell 工具的 timeout）时，schema 要把它挡掉，
         // 而不是收下再静默忽略 —— 否则模型以为自己设了什么，实际什么也没设。
         const toolset = createRemoteToolset({
@@ -141,7 +140,7 @@ describe('工具定义', () => {
             globalHostsPath: join(workDir, 'none.json'),
             fetchIdeServers: async () => [],
         });
-        for (const build of [remoteExecTool, remoteListServersTool, remoteUploadTool, remoteDownloadTool]) {
+        for (const build of [remoteShellTool, remoteListServersTool]) {
             expect(build(toolset).input.additionalProperties).toBe(false);
         }
     });
@@ -153,7 +152,7 @@ describe('工具定义', () => {
             globalHostsPath: globalPath,
             fetchIdeServers: async () => [ideServer('deploy1')],
         });
-        const exec = remoteExecTool(toolset);
+        const exec = remoteShellTool(toolset);
         const {content} = await exec.execute({server: 'dev1', command: 'ls'});
         expect(content).toContain('没有名为 "dev1" 的服务器');
         expect(content).toContain('deploy1');
@@ -161,242 +160,7 @@ describe('工具定义', () => {
     });
 });
 
-describe('文件同步工具', () => {
-    it('deployment 名找不到时列出全部候选', async () => {
-        const {root, globalPath} = projectWith({
-            globalHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: '/local/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'api'});
-        expect(content).toContain('没有名为 "api" 的 deployment');
-        expect(content).toContain('app  /local/app ↔ dev:/srv/app');
-    });
-
-    it('项目级绝对 localPath 直接报错，不尝试连接', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: '/abs/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('必须是相对项目根目录');
-    });
-
-    it('项目级绝对 localPath 合到 IDE 的同名机器上仍报错（按 deployment 自己的来源校验）', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    deployments: [{name: 'app', localPath: '/abs/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            // 同名机器来自 IDE：合并后 server.source 会变成 ide，但 deployment 来自项目级。
-            fetchIdeServers: async () => [ideServer('dev')],
-        });
-        const {content} = await remoteListServersTool(toolset).execute({});
-        expect(content).toContain('[IDE]');
-        expect(content).toContain('必须是相对项目根目录');
-    });
-
-    it('hosts.json 坏掉时列表给出告警，而不是静默当成空文件', async () => {
-        const root = mkdtempSync(join(workDir, 'broken-hosts-'));
-        mkdirSync(join(root, '.opencode', 'remote-shell'), {recursive: true});
-        writeFileSync(join(root, '.opencode', 'remote-shell', 'hosts.json'), '{not json');
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: join(workDir, 'none.json'),
-            fetchIdeServers: async () => [ideServer('a')],
-        });
-        const {content} = await remoteListServersTool(toolset).execute({});
-        expect(content).toContain('hosts.json 有内容读不出来');
-        expect(content).toContain('不是合法 JSON');
-    });
-
-    it('把 hosts.json 对账失败与 deployment 推送结果带进列表', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    deployments: [{name: 'app', localPath: 'app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-            reconcileFailure: () => 'deployment "bad" 的 localPath 必须是相对项目根目录的路径',
-            deploymentPush: () => new Map([['app', '未推到 IDE：IDE MCP 未连接']]),
-        });
-        const {content} = await remoteListServersTool(toolset).execute({});
-        expect(content).toContain('⚠ 上次把 hosts.json 的 deployment 对账到 IDE 时失败');
-        expect(content).toContain('未推到 IDE：IDE MCP 未连接');
-    });
-
-    it('项目级 localPath 用 .. 逃出项目时拒绝上传', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: '../outside', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('不能包含 ".."');
-    });
-
-    it('localPath 用反斜杠时拒绝上传', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: 'apps\\app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('必须使用');
-    });
-
-    it('deployPath 不是远端绝对路径时拒绝上传', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: 'apps/app', deployPath: 'srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('deployPath 必须是远端绝对路径');
-    });
-
-    it('跨 server 重名 deployment 时报冲突，不按排序猜', async () => {
-        const {root, globalPath} = projectWith({
-            projectHosts: {
-                a: {host: 'h1', username: 'u', password: 'p', deployments: [{name: 'app', localPath: 'apps/a', deployPath: '/srv/a'}]},
-                b: {host: 'h2', username: 'u', password: 'p', deployments: [{name: 'app', localPath: 'apps/b', deployPath: '/srv/b'}]},
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('重名');
-        expect(content).toContain('a、b');
-    });
-
-    it('全局 deployment 在列表里明确标注不会推 IDE', async () => {
-        const {root, globalPath} = projectWith({
-            globalHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: '/local/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteListServersTool(toolset).execute({});
-        expect(content).toContain('[全局，不推 IDE]');
-    });
-
-    it('mapping 名对但没凭据时报错，不尝试连接', async () => {
-        const {root, globalPath} = projectWith({
-            globalHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    deployments: [{name: 'app', localPath: '/local/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteDownloadTool(toolset).execute({deployment: 'app'});
-        expect(content).toContain('用密码认证，但没有密码');
-    });
-
-    it('remote_list_servers 带出 mapping', async () => {
-        const {root, globalPath} = projectWith({
-            globalHosts: {
-                dev: {
-                    host: 'h',
-                    username: 'u',
-                    password: 'p',
-                    deployments: [{name: 'app', localPath: '/local/app', deployPath: '/srv/app'}],
-                },
-            },
-        });
-        const toolset = createRemoteToolset({
-            projectPath: root,
-            globalHostsPath: globalPath,
-            fetchIdeServers: async () => [],
-        });
-        const {content} = await remoteListServersTool(toolset).execute({});
-        expect(content).toContain('- dev  h:22  u  [全局]');
-        expect(content).toContain('app  /local/app ↔ /srv/app');
-    });
-});
-
-describe('remote_exec 的机器发现', () => {
+describe('remote_shell 的机器发现', () => {
     it('不传 server 时返回可用机器列表，不猜机器', async () => {
         const {root, globalPath} = projectWith({
             globalHosts: {dev: {host: '10.0.0.9', username: 'u'}},
@@ -406,7 +170,7 @@ describe('remote_exec 的机器发现', () => {
             globalHostsPath: globalPath,
             fetchIdeServers: async () => [],
         });
-        const {content} = await remoteExecTool(toolset).execute({});
+        const {content} = await remoteShellTool(toolset).execute({});
         expect(content).toContain('10.0.0.9');
     });
 
@@ -419,7 +183,7 @@ describe('remote_exec 的机器发现', () => {
             globalHostsPath: globalPath,
             fetchIdeServers: async () => [],
         });
-        const {content} = await remoteExecTool(toolset).execute({server: 'dev'});
+        const {content} = await remoteShellTool(toolset).execute({server: 'dev'});
         expect(content).toContain('command 不能为空');
     });
 });
@@ -453,15 +217,15 @@ describe('认证方式', () => {
             fetchIdeServers: async () => [],
         });
         // 会去连 SSH（私钥不存在 → 读文件失败），但错误不是"没有凭据"
-        const {content} = await remoteUploadTool(toolset).execute({deployment: 'app'});
+        const {content} = await remoteShellTool(toolset).execute({server: 'dev', command: 'ls'});
         expect(content).not.toContain('没有可用于 SSH 的凭据');
     });
 });
 
 describe('truncateOutput', () => {
     it('短输出原样返回', () => {
-        expect(truncateOutput('a\nb\n')).toEqual({text: 'a\nb\n', truncated: false});
-        expect(truncateOutput('')).toEqual({text: '', truncated: false});
+        expect(truncateOutput('a\nb\n')).toEqual({text: 'a\nb\n', truncated: false, summary: null});
+        expect(truncateOutput('')).toEqual({text: '', truncated: false, summary: null});
     });
 
     it('超过 2000 行时保留头 200 与尾部，中间标省略', () => {
@@ -474,5 +238,21 @@ describe('truncateOutput', () => {
         expect(out[200]).toContain('省略');
         expect(out.at(-1)).toBe('line 4999');
         expect(out.length).toBe(2001);
+    });
+});
+
+
+describe('IDE-only 提示', () => {
+    it('serverListText 会列出不会自动导入的 deployment', async () => {
+        const toolset = createRemoteToolset({
+            projectPath: '/tmp/project',
+            globalHostsPath: '/tmp/no-hosts.json',
+            fetchIdeServers: async () => [],
+            ideOnly: () => new Set(['ide-only']),
+        });
+        // 没有服务器时也会先给提示
+        const text = await serverListText(toolset);
+        expect(text).toContain('不会自动导入');
+        expect(text).toContain('ide-only');
     });
 });

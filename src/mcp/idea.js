@@ -13,7 +13,7 @@
 //     HTTP header `IJ_MCP_SERVER_PROJECT_PATH` (see `serverConfig`).
 //   * Availability probe is TWO phases with their own budgets, because they
 //     answer different questions: `initialize` asks "is the endpoint there?"
-//     (cheap, must be answered fast) and `get_project_env` asks "is THIS project
+//     (cheap, must be answered fast) and `get_project_context` asks "is THIS project
 //     open in it?" (touches the project model, legitimately slow while the IDE
 //     indexes after a restart). One shared budget made the second phase inherit
 //     whatever the first one left over, so a cold IDE looked like "this project
@@ -39,7 +39,7 @@ export const PROBE_BUSY = 'busy';
 
 /** `initialize` 的预算：只判"端点在不在"，异常端点必须在 5s 内暴露。 */
 export const PROBE_INITIALIZE_TIMEOUT_MS = 5000;
-/** `get_project_env` 的预算：它要碰项目模型，冷启动/索引期就是慢。 */
+/** `get_project_context` 的预算：它要碰项目模型，冷启动/索引期就是慢。 */
 export const PROBE_CALL_TIMEOUT_MS = 15000;
 
 /**
@@ -68,12 +68,128 @@ const PROTOCOL_VERSION = '2025-06-18';
 const CALL_TIMEOUT_MS = 15000;
 
 /**
+ * 插件侧复用的 MCP session 空闲多久后关闭。
+ *
+ * 为什么复用：IDEA 的 MCP Server 在**每个新会话**上都会把全部工具（当前 120 个）重新
+ * 注册一遍，并按工具逐条广播 `ToolListChanged`（实测：一次会话 = 120 条通知）。插件
+ * 原来每次探测 / env 刷新都 initialize + DELETE，等于每分钟制造几十次全量注册；客户端
+ * 因此反复重载工具目录。复用后一个项目只有一条会话。
+ */
+const SESSION_IDLE_TTL_MS = 5 * 60_000;
+
+/** key = port | fetch 实现 | 规范化项目路径；fetch 身份进 key 是为了测试里不同假端点互不串。 */
+const sessionCache = new Map();
+const sessionInflight = new Map();
+const fetchIds = new WeakMap();
+let nextFetchId = 1;
+
+function fetchIdentity(fetchImpl) {
+  let id = fetchIds.get(fetchImpl);
+  if (id === undefined) {
+    id = nextFetchId++;
+    fetchIds.set(fetchImpl, id);
+  }
+  return id;
+}
+
+function sessionKey(port, projectPath, fetchImpl) {
+  return `${port}|${fetchIdentity(fetchImpl)}|${ideProjectPath(projectPath)}`;
+}
+
+async function closeCachedSession(key, fetchImpl) {
+  const entry = sessionCache.get(key);
+  if (!entry) return;
+  sessionCache.delete(key);
+  if (!entry.sessionId) return;
+  await deleteSession(entry.port, entry.projectPath, entry.sessionId, {fetchImpl, timeoutMs: 1500});
+}
+
+/**
+ * 取一条可用的 session；没有、过期或换了 fetch 实现就 initialize 一次。
+ * 同一 key 的并发调用共享同一次 initialize。
+ *
+ * @param {number} port
+ * @param {string} projectPath
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ * @returns {Promise<string | undefined>}
+ */
+async function ensureSession(port, projectPath, options = {}) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const key = sessionKey(port, projectPath, fetchImpl);
+  const cached = sessionCache.get(key);
+  if (cached && Date.now() - cached.lastUsedAt < SESSION_IDLE_TTL_MS) {
+    cached.lastUsedAt = Date.now();
+    return cached.sessionId;
+  }
+  if (cached) void closeCachedSession(key, fetchImpl);
+
+  const running = sessionInflight.get(key);
+  if (running) return running;
+
+  const run = (async () => {
+    const initialized = await postRequest(
+      {fetchImpl, port, projectPath, timeoutMs: options.timeoutMs},
+      initializePayload(),
+    );
+    if (initialized.state) {
+      const error = new Error(`IDE MCP 初始化失败（${initialized.state}）：端口 ${port}`);
+      error.state = initialized.state;
+      throw error;
+    }
+    if (!initialized.response.ok) {
+      const error = new Error(`IDE MCP 初始化返回 HTTP ${initialized.response.status}：端口 ${port}`);
+      error.state = PROBE_BUSY;
+      throw error;
+    }
+    const sessionId = sessionIdOf(initialized.response);
+    sessionCache.set(key, {
+      sessionId,
+      lastUsedAt: Date.now(),
+      port,
+      projectPath,
+    });
+    return sessionId;
+  })();
+  sessionInflight.set(key, run);
+  try {
+    return await run;
+  } finally {
+    sessionInflight.delete(key);
+  }
+}
+
+/**
+ * 丢掉一条缓存的 session（404 / 结构变化时）。下一次调用会重新 initialize。
+ *
+ * @param {number} port
+ * @param {string} projectPath
+ * @param {{ fetchImpl?: typeof fetch }} [options]
+ */
+export function invalidateIdeSession(port, projectPath, options = {}) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  void closeCachedSession(sessionKey(port, projectPath, fetchImpl), fetchImpl);
+}
+
+/**
+ * 主动关闭本项目缓存的 session（插件卸载 / 删除配置时）。
+ *
+ * @param {number} port
+ * @param {string} projectPath
+ * @param {{ fetchImpl?: typeof fetch }} [options]
+ * @returns {Promise<void>}
+ */
+export function closeIdeSession(port, projectPath, options = {}) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  return closeCachedSession(sessionKey(port, projectPath, fetchImpl), fetchImpl);
+}
+
+/**
  * Build the OpenCode MCP server config for a given IDE port + project.
  *
- * `codemode: false` exposes the IDE tools directly on the provider tool list
- * (as `<server>_<tool>`) instead of routing them through Code Mode. Direct
- * exposure passes each tool's full schema to the model, so parameter names are
- * known without exploration. The rest of an MCP server's options are unchanged.
+ * `codemode: true` exposes the IDE tools through OpenCode's Code Mode: the model
+ * reaches them as `tools.ide.<tool>` inside the `execute` tool, instead of every
+ * tool (with its full schema) sitting on the provider tool list. The guidance text
+ * therefore addresses them by that path, not by the flattened `ide_<tool>` name.
  *
  * The server NAME is not decided here: it is the project's tool prefix, chosen
  * by the caller (always `ide`). See
@@ -89,7 +205,7 @@ export function serverConfig(port, projectPath, options = {}) {
     type: 'remote',
     url: `http://127.0.0.1:${port}${MCP_STREAM_PATH}`,
     headers: { [PROJECT_HEADER]: ideProjectPath(projectPath) },
-    codemode: false,
+    codemode: true,
   };
   return withExecutionTimeout(config, options);
 }
@@ -127,41 +243,82 @@ function withExecutionTimeout(config, options) {
  * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options] `timeoutMs: 0` 表示不设超时
  * @returns {Promise<{ isError?: boolean, content?: Array<{ type: string, text?: string }> }>}
  */
+/** 每个 IDE 端点一条串行队列：IDE 同一时刻只处理一个工具调用，并发调用只会收到 `busy`。 */
+const ideQueues = new Map();
+
+/**
+ * 把任务排到同一个 IDE 端点的队尾。
+ *
+ * 排队而不是并发，是因为 IDE 的 MCP server 不排队：第二个并发请求直接返回 `busy`。
+ * 队列里的任务仍受各自的 deadline 约束，轮到它时已经超时就立刻失败，不再发起请求。
+ *
+ * @template T
+ * @param {string} key
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function enqueueIdeCall(key, task) {
+  const previous = ideQueues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => {}).then(task);
+  const tail = run.catch(() => {});
+  ideQueues.set(key, tail);
+  tail.finally(() => {
+    if (ideQueues.get(key) === tail) ideQueues.delete(key);
+  });
+  return run;
+}
+
 export async function callTool(port, projectPath, name, args = {}, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   // remote_* 不设内部超时（用户明确要求卡住由自己取消）；0 / Infinity 表示不挂定时器。
   const timeoutMs = options.timeoutMs ?? CALL_TIMEOUT_MS;
-  // 整次调用（initialize + tools/call）共用一个预算：调用方给的是"这次工具调用最多
-  // 等多久"，不是"每个 POST 等多久"。
+  // 整次调用共用一个预算：调用方给的是"这次工具调用最多等多久"。
   const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : undefined;
   const remaining = () => (deadline === undefined ? timeoutMs : Math.max(1, deadline - Date.now()));
-  const base = {fetchImpl, port, projectPath, timeoutMs: remaining()};
-  const initialized = await postRequest(base, initializePayload());
-  if (initialized.state) throw new Error(`IDE MCP 初始化失败（${initialized.state}）：端口 ${port}`);
-  const sessionId = sessionIdOf(initialized.response);
-  try {
-    const response = await postRequest(
-      {...base, sessionId, timeoutMs: remaining()},
-      callPayload(name, args),
-    );
-    if (response.state) throw new Error(`IDE MCP 调用失败（${response.state}）：${name}`);
-    if (!response.response.ok) throw new Error(`IDE MCP 返回 HTTP ${response.response.status}：${name}`);
-    const message = await parseToolResponse(response.response, remaining());
-    if (!message) throw new Error(`IDE MCP 返回了无法解析的响应：${name}`);
-    if (message.error) {
-      const detail = message.error?.message ?? JSON.stringify(message.error);
-      throw new Error(`IDE MCP 拒绝调用 ${name}：${detail}`);
-    }
-    return message.result;
-  } finally {
-    void deleteSession(port, projectPath, sessionId, {fetchImpl, timeoutMs: 1500});
+  if (deadline !== undefined && Date.now() >= deadline) {
+    throw new Error(`IDE 调用排队超时（${name}）：前一个工具调用还没结束。`);
   }
+  const call = (sessionId) => postRequest(
+    {fetchImpl, port, projectPath, sessionId, timeoutMs: remaining()},
+    callPayload(name, args),
+  );
+
+  return enqueueIdeCall(`${port}|${projectPath}`, async () => {
+  let sessionId = await ensureSession(port, projectPath, {fetchImpl, timeoutMs: remaining()});
+  let response = await call(sessionId);
+  // 缓存的会话被 IDE 关掉了：丢掉它，重新 initialize 一次再重试。
+  if (response.response?.status === 404) {
+    invalidateIdeSession(port, projectPath, {fetchImpl});
+    sessionId = await ensureSession(port, projectPath, {fetchImpl, timeoutMs: remaining()});
+    response = await call(sessionId);
+  }
+  // `busy` 是 IDE 的正常状态（同一时刻只处理一个工具调用），不是失败：
+  // 并发调用 / 上一次传输还没收尾时都会遇到。短退避重试，别把原始状态丢给模型。
+  for (let attempt = 0; response.state === 'busy' && attempt < 3; attempt += 1) {
+    const wait = Math.min(500 * (attempt + 1), Math.max(0, remaining() - 200));
+    if (wait <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    response = await call(sessionId);
+  }
+  if (response.state === 'busy') {
+    throw new Error(`IDE 正忙（另一个工具调用还在执行）：${name}。稍后再试；并发调用不会排队。`);
+  }
+  if (response.state) throw new Error(`IDE MCP 调用失败（${response.state}）：${name}`);
+  if (!response.response.ok) throw new Error(`IDE MCP 返回 HTTP ${response.response.status}：${name}`);
+  const message = await parseToolResponse(response.response, remaining());
+  if (!message) throw new Error(`IDE MCP 返回了无法解析的响应：${name}`);
+  if (message.error) {
+    const detail = message.error?.message ?? JSON.stringify(message.error);
+    throw new Error(`IDE MCP 拒绝调用 ${name}：${detail}`);
+  }
+  return message.result;
+  });
 }
 
 /**
  * 探测「这个 IDE 的 MCP 服务里，此刻打开着的是不是 `projectPath`」。
  *
- * 两段各有预算：`initialize` 只证明端点在（短），`get_project_env` 才回答项目问题
+ * 两段各有预算：`initialize` 只证明端点在（短），`get_project_context` 才回答项目问题
  * （长）。返回**结论**而不是布尔，调用方才能区分"等"、"开项目"、"拉起 IDE"。
  *
  * 永不抛错：任何失败都折算成一个 `state`。
@@ -177,62 +334,76 @@ export async function callTool(port, projectPath, name, args = {}, options = {})
  */
 export async function probeProject(port, projectPath, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const initialized = await postRequest({
+  const callTimeoutMs = options.callTimeoutMs ?? PROBE_CALL_TIMEOUT_MS;
+  const deadline = Date.now() + callTimeoutMs;
+  const contextRequest = (sessionId) => postRequest({
     fetchImpl,
     port,
     projectPath,
-    timeoutMs: options.initializeTimeoutMs ?? PROBE_INITIALIZE_TIMEOUT_MS,
-  }, initializePayload());
-  if (initialized.state) return {state: initialized.state};
-  if (!initialized.response.ok) {
-    // 端口已经在听：服务没准备好，不是 IDE 没开。
-    return {state: PROBE_BUSY, detail: `initialize HTTP ${initialized.response.status}`};
-  }
-  const sessionId = sessionIdOf(initialized.response);
-  const callTimeoutMs = options.callTimeoutMs ?? PROBE_CALL_TIMEOUT_MS;
-  const deadline = Date.now() + callTimeoutMs;
+    sessionId,
+    timeoutMs: Math.max(1, deadline - Date.now()),
+  }, callPayload('get_project_context', {}));
+
+  let sessionId;
   try {
-    const response = await postRequest({
+    sessionId = await ensureSession(port, projectPath, {
       fetchImpl,
-      port,
-      projectPath,
-      sessionId,
-      timeoutMs: callTimeoutMs,
-    }, callPayload('get_project_env', {}));
-    if (response.state) return {state: response.state};
-    if (!response.response.ok) {
-      return {state: PROBE_BUSY, detail: `get_project_env HTTP ${response.response.status}`};
-    }
-    let message;
-    try {
-      message = await parseToolResponse(response.response, Math.max(1, deadline - Date.now()));
-    } catch (error) {
-      return {state: PROBE_BUSY, detail: error instanceof Error ? error.message : String(error)};
-    }
-    if (!message || message.error) {
-      return {state: PROBE_BUSY, detail: 'get_project_env JSON-RPC error'};
-    }
-    const result = message.result;
-    if (result?.isError === true) {
-      const detail = textOf(result);
-      // 只有 IDE 明确说“项目没打开”才是 no-project；其它 isError 是服务没答好。
-      if (/Unable to determine the target project|doesn't correspond to any open project/i.test(detail)) {
-        return {state: PROBE_NO_PROJECT, detail};
-      }
-      return {state: PROBE_BUSY, detail};
-    }
-    const payload = (result?.structuredContent && typeof result.structuredContent === 'object')
-      ? result.structuredContent
-      : textJsonOf(result);
-    const reported = typeof payload?.projectPath === 'string' && payload.projectPath !== ''
-      ? payload.projectPath
-      : undefined;
-    if (!reported) return {state: PROBE_BUSY, detail: 'no projectPath in get_project_env'};
-    return {state: PROBE_OK, projectPath: reported};
-  } finally {
-    // 探测不是长期会话：用完就删，否则 IDEA 侧会堆满 abandoned session。
-    void deleteSession(port, projectPath, sessionId, {fetchImpl, timeoutMs: 1500});
+      timeoutMs: options.initializeTimeoutMs ?? PROBE_INITIALIZE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    return {
+      state: error?.state ?? PROBE_DOWN,
+      detail: error instanceof Error ? error.message : String(error),
+    };
   }
+
+  let response = await contextRequest(sessionId);
+  // 缓存会话被 IDE 关掉了：重建一次再判，不能把"session 过期"误读成 down/busy。
+  if (response.response?.status === 404) {
+    invalidateIdeSession(port, projectPath, {fetchImpl});
+    try {
+      sessionId = await ensureSession(port, projectPath, {
+        fetchImpl,
+        timeoutMs: options.initializeTimeoutMs ?? PROBE_INITIALIZE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      return {
+        state: error?.state ?? PROBE_DOWN,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    response = await contextRequest(sessionId);
+  }
+  if (response.state) return {state: response.state};
+  if (!response.response.ok) {
+    return {state: PROBE_BUSY, detail: `get_project_context HTTP ${response.response.status}`};
+  }
+  let message;
+  try {
+    message = await parseToolResponse(response.response, Math.max(1, deadline - Date.now()));
+  } catch (error) {
+    return {state: PROBE_BUSY, detail: error instanceof Error ? error.message : String(error)};
+  }
+  if (!message || message.error) {
+    return {state: PROBE_BUSY, detail: 'get_project_context JSON-RPC error'};
+  }
+  const result = message.result;
+  if (result?.isError === true) {
+    const detail = textOf(result);
+    // 只有 IDE 明确说“项目没打开”才是 no-project；其它 isError 是服务没答好。
+    if (/Unable to determine the target project|doesn't correspond to any open project/i.test(detail)) {
+      return {state: PROBE_NO_PROJECT, detail};
+    }
+    return {state: PROBE_BUSY, detail};
+  }
+  const payload = (result?.structuredContent && typeof result.structuredContent === 'object')
+    ? result.structuredContent
+    : textJsonOf(result);
+  const reported = typeof payload?.projectPath === 'string' && payload.projectPath !== ''
+    ? payload.projectPath
+    : undefined;
+  if (!reported) return {state: PROBE_BUSY, detail: 'no projectPath in get_project_context'};
+  return {state: PROBE_OK, projectPath: reported};
 }
 
 /**

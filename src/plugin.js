@@ -57,6 +57,7 @@ import {statSync} from 'node:fs';
 
 import {
     callTool,
+    closeIdeSession,
     PROBE_DOWN,
     PROBE_INITIALIZE_TIMEOUT_MS,
     PROBE_NO_PROJECT,
@@ -98,32 +99,46 @@ import {readSkills} from './skill/loader.js';
 import {logEvent} from './log.js';
 import {
     createRemoteToolset,
-    remoteDownloadTool,
-    remoteExecTool,
+    remoteShellTool,
     remoteListServersTool,
-    remoteUploadTool,
 } from './remote/tools.js';
-import {HostsConfigError, syncRemoteConfig} from './remote/persist.js';
+import {HostsConfigError, mergeIdeDeployments, syncRemoteConfig} from './remote/persist.js';
 import {projectHostsPath} from './remote/hosts.js';
 import {
-    REMOTE_DEPLOY_DISPLAY,
+    DOCKER_DEPLOY_DISPLAY,
     REMOTE_SHELL_DISPLAY,
     REMOTE_FILES_DISPLAY,
     ideTool,
-    remoteDeployPrompt,
+    dockerDeployPrompt,
     remoteShellPrompt,
     remoteFilesPrompt,
 } from './remote/prompts.js';
+import {
+    DOCKER_MANAGER_DISPLAY,
+    JOB_MANAGER_DISPLAY,
+    RUN_JOB_DISPLAY,
+    RUN_SERVICE_DISPLAY,
+    SERVICE_MANAGER_DISPLAY,
+    WORKFLOW_DISPLAY,
+    WORKFLOW_MANAGER_DISPLAY,
+    dockerManagerPrompt,
+    jobManagerPrompt,
+    runJobPrompt,
+    runServicePrompt,
+    serviceManagerPrompt,
+    workflowManagerPrompt,
+    workflowPrompt,
+} from './run-prompts.js';
 
 /**
  * 一次**逻辑探测**的总预算：在这段时间里按退避重试着探测，直到拿到结论。
  *
- * 为什么不是"单次请求超时"：冷启动/索引期 IDE 会把 `get_project_env` 拖住，单发一次短预算
+ * 为什么不是"单次请求超时"：冷启动/索引期 IDE 会把 `get_project_context` 拖住，单发一次短预算
  * 必然误判成"这个项目没打开"。这里给的是"这次探测最多等多久"，内部的两次握手各有
  * 自己的预算（见 `mcp/idea.js` 的 `probeProject`）。
  */
 const DEFAULT_MCP_PROBE_TIMEOUT_MS = 25000;
-// 单次尝试里 `get_project_env` 的等待上限。索引期它会明显变慢，不能按 localhost 的
+// 单次尝试里 `get_project_context` 的等待上限。索引期它会明显变慢，不能按 localhost 的
 // 速度假设给它 15s；总预算 25s 仍然留有重试空间。
 const DEFAULT_PROBE_ATTEMPT_TIMEOUT_MS = 15000;
 // `prompt` 钩子会 await 探测；给它一个更短的预算，避免索引期把用户消息卡住。
@@ -142,11 +157,16 @@ const DEFAULT_TOOL_REFRESH_TIMEOUT_MS = 5000;
 // beyond any normal IDE tool and turns that hang into a normal error the failure
 // classifier can act on.
 const DEFAULT_EXECUTION_TIMEOUT_MS = 600000;
-// `get_project_env` is a small read that the connect flow AWAITS. Three seconds
+// `get_project_context` is a small read that the connect flow AWAITS. Three seconds
 // is enough for a healthy IDE and short enough that a wedged one cannot stall
 // `/open-in-ide` or a shell creation.
 const PROJECT_ENV_TIMEOUT_MS = 5000;
-// `get_ssh_servers` / `sync_deployments`：前者是一次读，后者会写 IDE 的 Deployment 配置
+// `get_project_context` 的客户端缓存：10s 内的多次读取共用一个快照。
+// 它同时是探活 / shell 注入 / remote_shell / 部署对账的唯一数据源。
+const IDE_CONTEXT_TTL_MS = 10000;
+// 定时同步间隔：每次都是全量快照，两边都没变时合并与推 IDE 都是空操作。
+const IDE_CONTEXT_POLL_MS = 10000;
+// `get_project_context.servers` / `sync_deployments`：前者是一次读，后者会写 IDE 的 Deployment 配置
 // 并触发 UI 刷新，给 10s 的余量；仍然是一个有界上限，不会挂住命令。
 const IDE_CONFIG_TIMEOUT_MS = 10000;
 
@@ -167,7 +187,7 @@ const PROJECT_ENV_TTL_MS = 60000;
 const PATH_DELIMITER = process.platform === 'win32' ? ';' : ':';
 
 /**
- * Parse a `get_project_env` result into `{ PATH, variables }`.
+ * Parse a `get_project_context` result into `{ PATH, variables }`.
  *
  * `structuredContent` is preferred (registered with the tool's output schema);
  * the text body is the fallback because an error result carries no structured
@@ -181,7 +201,10 @@ export function projectEnvFromResult(result) {
     const payload = (result.structuredContent && typeof result.structuredContent === 'object')
         ? result.structuredContent
         : textJson(result);
-    const env = normalizeProjectEnv(payload);
+    // 新形状把环境塞在 `env` 下（沿 `get_project_context` 的字段分组）；
+    // 旧形状是顶层 `{PATH, variables}`，两条都认，调用方不用关心版本。
+    const nested = payload?.env && typeof payload.env === 'object' ? payload.env : payload;
+    const env = normalizeProjectEnv(nested);
     if (!env) return undefined;
     if (typeof payload?.projectPath === 'string' && payload.projectPath !== '') {
         env.projectPath = payload.projectPath;
@@ -193,7 +216,7 @@ export function projectEnvFromResult(result) {
  * 两个项目路径是否**完全同一个目录**（不是父子关系）。
  *
  * IDE 会把"落在某个已打开项目目录树内"的路径解析到那个项目，所以只靠一次成功的
- * 工具调用无法判断 IDE 打开的是不是同一个目录；必须比较 `get_project_env` 返回的
+ * 工具调用无法判断 IDE 打开的是不是同一个目录；必须比较 `get_project_context` 返回的
  * `projectPath`。macOS / Windows 的文件系统大小写不敏感，比较时统一小写。
  *
  * @param {string} left
@@ -245,7 +268,7 @@ function textJson(result) {
 }
 
 /**
- * Parse a `get_ssh_servers` result into the plugin's own server shape.
+ * Parse a `get_project_context.servers` result into the plugin's own server shape.
  *
  * 只认有 name + host 的条目；其余字段缺了就用默认值 —— 凭据缺失的服务器仍然列出来
  * （`remote_list_servers` 要能看到它），执行时才报"没有凭据"。
@@ -306,7 +329,7 @@ export function ideServersFromResult(result) {
  * IDE MCP tools that must never reach the model, listed by **suffix**.
  *
  * 存后缀而不是完整工具名:IDE 工具都以 `ide_` 开头,写死 `idea_...` 会永远命中不了。
- * 展开由 `removeIdeToolDefinitions` 按当前前缀完成。
+ * 展开由 `removeHiddenIdeTools` 按当前前缀从注册表里删除。
  *
  * Grouped by the IDE's Exposed Tools page so the list stays auditable. Anything
  * listed here is stripped from every model request, even while the IDE is up.
@@ -367,12 +390,12 @@ export function ideServersFromResult(result) {
  *   environment. It was exposed on the assumption that it ran with the SDKs the
  *   user configured in the IDE (JDK, Node, Python, ...), but measured against a
  *   real IDE it brings no environment a native `shell` call does not already
- *   have. The project environment is delivered by `get_project_env` through the
+ *   have. The project environment is delivered by `get_project_context` through the
  *   plugin's own `shell` hook, so the native shell IS the project shell. Remote
- *   commands are handled by this plugin's `remote_exec` (over SSH) instead of the
+ *   commands are handled by this plugin's `remote_shell` (over SSH) instead of the
  *   IDE's own remote terminal, so those tools are hidden as well.
- * - Environment / credential channels: `get_project_env` and
- *   `get_ssh_servers` are data channels for this plugin, not tasks. The
+ * - Environment / credential channels: `get_project_context` and
+ *   `get_project_context.servers` are data channels for this plugin, not tasks. The
  *   model never needs them, and exposing them only invites calls that duplicate
  *   what the plugin already does.
  */
@@ -382,20 +405,22 @@ export const HIDDEN_IDE_TOOL_SUFFIXES = [
     'get_repositories',
     // Router
     'execute_tool',
-    // Run: the built-in `execute_run_configuration` waits for the process to EXIT. A Remote
-    // Process session follows remote logs and never terminates, so on that configuration type
-    // it blocks forever and the caller cannot tell success from failure (measured: the remote
-    // container was up while the tool call was still pending). `rerun_run_configuration` covers
-    // it: it returns as soon as the start is TRIGGERED, and for job-type configurations it waits
-    // for the exit code itself. It also has no "run a temporary configuration from a code location"
-    // (filePath + line) mode — that mode is not needed here, and keeping the tool around only
-    // gives the model a way to hang.
+    // Run: the built-in `execute_run_configuration` waits for the process to EXIT, which is
+    // wrong for services (never exits) and useless for Docker deployments (no Run content at
+    // all). The dedicated `run_service` / `run_job` / `run_docker` tools return what each kind
+    // actually means — triggered / exit code / deployment status — and its "temporary
+    // configuration from a code location" mode is not needed here. Keeping it would only give
+    // the model another way to hang.
     'execute_run_configuration',
+    // `get_run_configurations` is the built-in listing tool; the companion plugin's
+    // `list_run_configurations` replaces it (kind filter + our shape). Leaving both visible made the
+    // model call the wrong one and get a different JSON shape.
+    'get_run_configurations',
     // IDE terminal: no advantage over the native shell (see the note above).
     'execute_terminal_command',
-    // Remote terminal / transfer: replaced by this plugin's remote_exec / remote_upload /
-    // remote_download. These suffixes now name tools the companion plugin no longer ships —
-    // they stay here so an installation that has not upgraded yet cannot leak them to the model.
+    // Remote terminal / transfer: replaced by this plugin's remote_shell and the IDE's own
+    // upload_deployment / download_deployment. These suffixes name tools the companion plugin
+    // no longer ships — they stay here so an older installation cannot leak them to the model.
     'execute_in_remote_host',
     'terminal_read',
     'terminal_interrupt',
@@ -404,11 +429,14 @@ export const HIDDEN_IDE_TOOL_SUFFIXES = [
     'upload_to_deployment',
     'download_from_deployment',
     'get_deployment_task_status',
-    // Environment channel: consumed by this plugin's shell hook (see the note above).
+    // The one read channel: project env + SSH credentials + deployment mappings. Consumed by
+    // the shell hook, remote_shell and the periodic reconcile (see the note above).
+    'get_project_context',
+    // Retired names from the previous channel split: keep hiding them so a not-yet-upgraded
+    // companion plugin cannot leak them to the model.
     'get_project_env',
-    // Credential channel: consumed by this plugin's remote_exec (see the note above).
     'get_ssh_servers',
-    // Deployment writer: consumed by /remote-config-sync and the fingerprint reconcile.
+    // Deployment writer: consumed by the periodic reconcile (hosts.json → IDE).
     'sync_deployments',
     // Debugger
     'xdebug_control_session',
@@ -480,18 +508,21 @@ export const HIDDEN_IDE_TOOL_SUFFIXES = [
  * @param {readonly string[]} suffixes
  * @param {readonly string[]} prefixes 当前所有项目的工具前缀（含下划线）。
  */
-function removeIdeToolDefinitions(tools, suffixes, prefixes) {
-    if (!tools || typeof tools !== 'object') return 0;
-    let removed = 0;
+/**
+ * 从工具注册表里删掉不给模型看的 IDE 工具。
+ *
+ * Code Mode 下这些工具不在请求的工具快照里（快照里只有 `execute`），所以只能在注册表这一层
+ * 删除——`Tool.Service.transform` 的 `remove` 会同时把它们从 Code Mode 的 catalog 里拿掉。
+ * 注册顺序决定了优先级：插件的 transform 晚于 MCP 的，因此删除会覆盖 MCP 的 `add`。
+ *
+ * @param {{ remove: (id: string) => void }} editor
+ * @param {readonly string[]} suffixes
+ * @param {readonly string[]} prefixes
+ */
+function removeHiddenIdeTools(editor, suffixes, prefixes) {
     for (const prefix of prefixes) {
-        for (const suffix of suffixes) {
-            const name = `${prefix}${suffix}`;
-            if (!(name in tools)) continue;
-            delete tools[name];
-            removed += 1;
-        }
+        for (const suffix of suffixes) editor.remove(`${prefix}${suffix}`);
     }
-    return removed;
 }
 
 /** @param {ReadonlyArray<{ id?: string }> | undefined} tools */
@@ -658,7 +689,7 @@ export function ideFeedback(result) {
             return 'IDE MCP 已连接,但原生 IDE 工具列表尚未完成注册。请稍后再次执行 /open-in-ide。';
         case 'env-unready': {
             const where = nameOf(result?.project);
-            return `IDE MCP 已连接(${where}),但项目环境变量没取到(get_project_env 失败),连接未完成。请重试 /open-in-ide;若一直失败,检查 IDE 的日志。`;
+            return `IDE MCP 已连接(${where}),但项目环境变量没取到(get_project_context 失败),连接未完成。请重试 /open-in-ide;若一直失败,检查 IDE 的日志。`;
         }
         case 'mcp-unavailable': {
             const where = nameOf(result?.project);
@@ -814,7 +845,7 @@ export default {
         const launchEnabled = options.openInIde !== false;
         // 一次逻辑探测（含内部退避重试）的总预算。
         const mcpProbeTimeoutMs = asPositiveNumber(options.mcpProbeTimeoutMs, DEFAULT_MCP_PROBE_TIMEOUT_MS);
-        // 单次尝试里 `get_project_env` 最多等多久。必须小于总预算，否则第一次 `busy`
+        // 单次尝试里 `get_project_context` 最多等多久。必须小于总预算，否则第一次 `busy`
         // 就吃掉全部预算，重试等于不存在。
         const probeAttemptTimeoutMs = asPositiveNumber(options.probeAttemptTimeoutMs, DEFAULT_PROBE_ATTEMPT_TIMEOUT_MS);
         const probeRetryOverride = Array.isArray(options.probeRetryBackoffsMs)
@@ -850,7 +881,7 @@ export default {
         let toolTransformRegistration;
         /** `shell.hook("create.before")` 的注册：把项目环境注入每条新 shell。 */
         let shellRegistration;
-        /** `remote_exec` / `remote_list_servers` 的注册。 */
+        /** `remote_shell` / `remote_list_servers` 的注册。 */
         let remoteToolsRegistration;
         /** @type {{ dispose: () => Promise<void> | void } | undefined} */
         let promptRegistration;
@@ -859,6 +890,9 @@ export default {
         /** @type {{ dispose: () => Promise<void> | void } | undefined} */
         let skillRegistration;
         let disposed = false;
+        /** 10s 定时同步：全量合并 IDE 映射与 hosts.json（幂等，不变就不写）。 */
+        let contextTimer;
+        let contextPollInFlight = false;
 
         // Latches when a request showed the IDE tools are gone. It is cleared
         // only by a successful rebuild. It is set from the `context` hook (a request
@@ -870,7 +904,7 @@ export default {
         // not a root that simply never connected.
         let wasServing = false;
 
-        // root 项目的环境变量（`get_project_env` 的结果）。连接成功后才会有值；
+        // root 项目的环境变量（`get_project_context` 的结果）。连接成功后才会有值；
         // 每次 shell 创建时读它，出 TTL 就同一次同步重拉（5s 上限，失败不注入）。
         /** @type {{ PATH: string, variables: Record<string, string> } | undefined} */
         let projectEnv;
@@ -997,8 +1031,11 @@ export default {
             // 连接不复存在，环境变量缓存也一起作废：下一条 shell 不会再拿到旧项目的 PATH。
             projectEnv = undefined;
             projectEnvAt = 0;
+            ideContext = undefined;
+            stopContextPoll();
             const current = registrations.slice();
             registrations.length = 0;
+            activeBindings = [];
             if (current.length === 0) return;
             for (const registration of current) {
                 try {
@@ -1007,6 +1044,40 @@ export default {
                     // best effort
                 }
             }
+        };
+
+        /** 一次廉价检查：工具目录里现在有没有 `ide_*`。 */
+        const hasIdeTools = async () => {
+            if (typeof ctx.tool?.list !== 'function') return false;
+            try {
+                return toolIds(await ctx.tool.list()).some((id) => isIdeToolName(id));
+            } catch {
+                return false;
+            }
+        };
+
+        /**
+         * IDE 是否真的连着。
+         *
+         * Code Mode 下工具不再出现在请求的工具快照里，所以不能再靠"快照里有 `ide_*`"判断。
+         * 以 MCP 连接状态为准（`ctx.mcp.list()`），更老/更新的客户端没有这个 API 时退回工具目录。
+         */
+        const ideServing = async () => {
+            if (typeof ctx.mcp?.list === 'function') {
+                try {
+                    const result = await ctx.mcp.list();
+                    const server = (result?.data ?? []).find((entry) => entry?.name === ROOT_SERVER_NAME);
+                    const status = server?.status?.status;
+                    if (status === 'connected') return true;
+                    // 明确的失败态：不要拿残留工具骗自己。
+                    if (status === 'failed' || status === 'disabled' || status === 'needs_auth') return false;
+                    // pending / 没有条目：连接还在建立。以注册表里的工具为准（Code Mode 下也在）。
+                    return await hasIdeTools();
+                } catch {
+                    // 查询失败时退回工具目录，不要因此误判成"没连"
+                }
+            }
+            return hasIdeTools();
         };
 
         const waitForIdeTools = async () => {
@@ -1035,12 +1106,14 @@ export default {
          *
          * IDEA 的 MCP 端口**会漂**：2026.3 起用户可自配，端口被占时 IDEA 又会静默上浮
          * （见 `ide-projects.js` 的 `IDEA_PORT_SCAN_SPAN`）。所以连接后的工具调用
-         * （`get_project_env`、`get_ssh_servers`）不再打写死的端口，而是打**这次探测
+         * （`get_project_context`、`get_project_context.servers`）不再打写死的端口，而是打**这次探测
          * 命中的那个**；探测拿不到 `ok` 时它会被清空，等下一轮重扫。
          *
          * @type {number | undefined}
          */
         let activeIdePort;
+        /** 当前注册的绑定（端口 + 项目）；空表示没有有效注册。 */
+        let activeBindings = [];
 
         /**
          * IDE 的 MCP 端口：优先用最近一次探测命中的端口，没探测过（或上次扫空了）时
@@ -1051,7 +1124,7 @@ export default {
         const portFor = () => activeIdePort ?? IDE_PORTS.idea;
 
         /**
-         * 拉 **root 项目** 的环境变量（`get_project_env`）。
+         * 拉 **root 项目** 的环境变量（`get_project_context`）。
          *
          * 只取 root：PATH 的语义是"这个会话的基础环境"，按子目录分流会把同一份
          * shell 状态切成几套互不相干的 PATH。
@@ -1064,15 +1137,9 @@ export default {
         const loadProjectEnv = async () => {
             if (envLoadInFlight) return envLoadInFlight;
             const run = (async () => {
-                const project = currentProject();
-                const port = project ? portFor() : undefined;
-                if (!project || port === undefined) return false;
-                const result = await callTool(port, project.path, 'get_project_env', {}, {
-                    timeoutMs: PROJECT_ENV_TIMEOUT_MS,
-                }).catch(() => undefined);
-                const env = projectEnvFromResult(result);
-                if (!env) return false;
-                projectEnv = env;
+                const context = await fetchIdeContext({timeoutMs: PROJECT_ENV_TIMEOUT_MS}).catch(() => undefined);
+                if (!context?.env) return false;
+                projectEnv = context.env;
                 projectEnvAt = Date.now();
                 return true;
             })();
@@ -1085,7 +1152,7 @@ export default {
         };
 
         /**
-         * 调一次 IDE 的隐藏工具（`get_ssh_servers` / `sync_deployments`）。
+         * 调一次 IDE 的隐藏工具（`get_project_context.servers` / `sync_deployments`）。
          *
          * 与模型可见的 IDE 工具分开：这两个是数据通道，参数固定、结果由插件消费。
          * 工具自己的错误文本（例如 `[deployment_config_incomplete]` 点名了哪台缺配置）
@@ -1117,15 +1184,75 @@ export default {
         };
 
         /**
+         * 这个 IDE 会话的全部上下文：`get_project_context` 的一次快照。
+         *
+         * 探活、shell 注入、`remote_shell`、部署对账都读它，10s 内共享同一个结果。
+         * 无状态全量：每次都拿完整快照，调用方自己保持合并/写盘的幂等。
+         *
+         * @type {{
+         *   projectPath: string,
+         *   env?: { PATH: string, variables: Record<string, string> },
+         *   servers: Array<import('./remote/hosts.js').RemoteServer>,
+         *   deployments: Array<Record<string, unknown>>,
+         *   problems: Array<Record<string, unknown>>,
+         *   at: number,
+         * } | undefined}
+         */
+        let ideContext;
+        /** @type {Promise<NonNullable<typeof ideContext>> | undefined} */
+        let ideContextInFlight;
+
+        /**
+         * 读一次 `get_project_context`（带 10s 缓存）。
+         *
+         * @param {{ force?: boolean }} [options]
+         */
+        const fetchIdeContext = async ({force = false, timeoutMs} = {}) => {
+            const now = Date.now();
+            if (!force && ideContext && now - ideContext.at < IDE_CONTEXT_TTL_MS) return ideContext;
+            if (ideContextInFlight) return ideContextInFlight;
+            const run = (async () => {
+                // 无状态全量：不传 `since`，每次都是完整快照。调用方（合并 / 写盘）自己幂等。
+                const result = await callIdeTool('get_project_context', {}, {
+                    timeoutMs: timeoutMs ?? IDE_CONFIG_TIMEOUT_MS,
+                });
+                /** @type {Record<string, unknown>} */
+                const payload = (result.structuredContent && typeof result.structuredContent === 'object')
+                    ? /** @type {Record<string, unknown>} */ (result.structuredContent)
+                    : textJson(result) ?? {};
+                const env = projectEnvFromResult(result);
+                ideContext = {
+                    projectPath: typeof payload.projectPath === 'string' ? payload.projectPath : projectPath,
+                    env: env ? {PATH: env.PATH, variables: env.variables} : undefined,
+                    servers: ideServersFromResult(result),
+                    deployments: Array.isArray(payload.deployments)
+                        ? /** @type {Array<Record<string, unknown>>} */ (payload.deployments)
+                        : [],
+                    problems: Array.isArray(payload.problems)
+                        ? /** @type {Array<Record<string, unknown>>} */ (payload.problems)
+                        : [],
+                    at: Date.now(),
+                };
+                return ideContext;
+            })();
+            ideContextInFlight = run;
+            try {
+                return await run;
+            } finally {
+                if (ideContextInFlight === run) ideContextInFlight = undefined;
+            }
+        };
+
+        /**
          * 远程执行的数据源：IDE 的 SSH 配置 + 凭据。
          *
-         * 每次 `remote_exec` 命中缓存就不打 IDE；未命中或连接失败才强制刷新（见
+         * 每次 `remote_shell` 命中缓存就不打 IDE；未命中或连接失败才强制刷新（见
          * `createRemoteToolset`）。IDE 没开时抛错，toolset 会吞掉并退到项目级 /
          * 全局的 hosts.json。
          */
-        const fetchIdeServers = async () => {
-            const result = await callIdeTool('get_ssh_servers', {});
-            return ideServersFromResult(result);
+        const fetchIdeServers = async (options = {}) => {
+            const context = await fetchIdeContext({force: options.force === true});
+            return context.servers;
         };
 
         /**
@@ -1167,11 +1294,14 @@ export default {
         /** 最近一次 hosts.json → IDE 自动对账的失败原因；成功后清空。 */
         /** @type {string | undefined} */
         let hostsReconcileFailure;
+        /** IDE 里有、hosts.json 没有的 deployment（只报告，不自动导入）。 */
+        /** @type {Set<string>} */
+        let ideOnlyDeployments = new Set();
 
         /**
          * 推一条 server 的 deployment，并记录每一名的结果。
          *
-         * 不抛错：调用方（指纹对账 / `/remote-config-sync`）要的是一份“哪几条没推成”的报告，
+         * 不抛错：调用方（定时对账）要的是一份“哪几条没推成”的报告，
          * 一条失败不该让其余的部署停摆。
          *
          * @param {{ server: string, deployments: Array<{ name: string, localPath: string, deployPath: string, exclude: string[] }> }} target
@@ -1202,11 +1332,70 @@ export default {
             }
         };
 
+        /** 停掉 10s 定时同步（连接断开 / 插件回收时）。 */
+        const stopContextPoll = () => {
+            if (contextTimer === undefined) return;
+            clearInterval(contextTimer);
+            contextTimer = undefined;
+        };
+
+        /**
+         * 一轮定时同步：全量合并（每一次都跑，靠下游的幂等保证没有副作用）。
+         *
+         * 方向：
+         *   hosts.json 是 deployment 的唯一事实源 → 推 IDE（以 hosts 为准）；
+         *   IDE 有、hosts.json 没有 → 只记录为 `ideOnlyDeployments` 并报告，**不自动导入**。
+         */
+        const pollContext = async () => {
+            if (disposed || !config || contextPollInFlight) return;
+            contextPollInFlight = true;
+            try {
+                if (!(await ideServing())) return;
+                const context = await fetchIdeContext({force: true}).catch(() => undefined);
+                if (!context) return;
+                // 无状态全量：每轮都合并。两边都没变时 `mergeIdeDeployments` 不写盘、
+                // `sync_deployments` 返回 unchanged，所以这一轮没有副作用。
+                try {
+                    // 空快照也要走这里：否则 IDE 里的 deployment 全删掉后，
+                    // `ideOnlyDeployments` 会一直保留上一次的提示。
+                    const inspected = context.deployments.length > 0
+                        ? mergeIdeDeployments({projectPath, deployments: context.deployments})
+                        : {orphaned: []};
+                    const next = new Set(inspected.orphaned);
+                    const changed = next.size !== ideOnlyDeployments.size
+                        || [...next].some((name) => !ideOnlyDeployments.has(name));
+                    if (changed) {
+                        logEvent('remote.deployments.ide_only', {names: [...next].join(',')});
+                    }
+                    ideOnlyDeployments = next;
+                } catch (error) {
+                    logEvent('remote.deployments.inspect_failed', {
+                        detail: error instanceof Error ? error.message : String(error),
+                    });
+                }
+                await syncHostsAndIde();
+            } finally {
+                contextPollInFlight = false;
+            }
+        };
+
+        /** 连上 IDE 后启动 10s 定时同步；重复调用是空操作。 */
+        const startContextPoll = () => {
+            if (contextTimer !== undefined || disposed) return;
+            contextTimer = setInterval(() => {
+                void pollContext();
+            }, IDE_CONTEXT_POLL_MS);
+            // Node 的 timer 不阻挡进程退出；OpenCode 插件进程里也一样。
+            contextTimer.unref?.();
+            void pollContext();
+        };
+
         const remoteToolset = createRemoteToolset({
             projectPath,
             fetchIdeServers,
             reconcileFailure: () => hostsReconcileFailure,
             deploymentPush: () => deploymentPushStatus,
+            ideOnly: () => ideOnlyDeployments,
         });
 
         /**
@@ -1229,18 +1418,13 @@ export default {
         let hostsReconcile;
 
         /**
-         * 指纹变了就把 hosts.json 静默对齐到 IDE。
+         * 无条件把 hosts.json 与 IDE 对齐一次（两个方向，内部全程幂等）。
          *
-         * 触发点是 `tool.execute.after` 与 `session.hook('prompt')`：前者覆盖 AI 的编辑，
-         * 后者覆盖用户手改。失败**不弹窗**，但必须留痕：写日志 + 把原因挂到
-         * `remote_list_servers` 的输出上 —— 只重置指纹的话，用户看到的永远是“IDE 里一条
-         * deployment 都没有”，而真正的原因（例如项目级 localPath 是绝对路径）一次都看不到。
+         * 定时器每 10s 调一次；`reconcileHostsIfChanged` 在工具调用后按指纹兜底调一次。
+         * 单飞：两条路径不会同时跑。
          */
-        const reconcileHostsIfChanged = () => {
+        const syncHostsAndIde = () => {
             if (hostsReconcile) return hostsReconcile;
-            const current = hostsFingerprint();
-            if (current === '' || current === lastHostsFingerprint) return undefined;
-            lastHostsFingerprint = current;
             hostsReconcile = (async () => {
                 try {
                     const servers = await fetchIdeServers();
@@ -1262,25 +1446,37 @@ export default {
                         else logEvent('remote.hosts.reconcile.recovered', {});
                     }
                     hostsReconcileFailure = failure;
-                    // 写回会刷新 mtime：把“这次写完后的指纹”记下来，下一次工具调用
-                    // 不会把插件自己的写入当成用户改动、再对账一遍。
                     lastHostsFingerprint = hostsFingerprint();
                     await remoteToolset.load({force: true}).catch(() => {});
                 } catch (error) {
-                    // IDE 没开 / 读配置失败：记下来，下次交互再试。
+                    // IDE 没开 / 读配置失败：记下来，下一轮再试。
                     const message = error instanceof Error ? error.message : String(error);
                     if (message !== hostsReconcileFailure) {
                         logEvent('remote.hosts.reconcile.failed', {detail: message});
                     }
                     hostsReconcileFailure = message;
                     // 文件本身坏了：等用户改文件，不要每个工具调用都重读并再造一份备份。
-                    // IDE 暂时不可用则保留原来的重试节奏。
-                    lastHostsFingerprint = error instanceof HostsConfigError ? current : '';
+                    lastHostsFingerprint = error instanceof HostsConfigError ? hostsFingerprint() : '';
                 } finally {
                     hostsReconcile = undefined;
                 }
             })();
             return hostsReconcile;
+        };
+
+        /**
+         * 工具调用后按指纹决定要不要对齐。
+         *
+         * 不做文件监听：OpenCode 没有文件系统事件，编辑器保存 / rename 会让 watch 失效。
+         * 每次工具执行后 stat 一次就够了 —— AI 改完，下一个工具调用就对账。
+         *
+         * 失败**不弹窗**，但必须留痕：写日志 + 把原因挂到 `remote_list_servers` 的输出上。
+         */
+        const reconcileHostsIfChanged = () => {
+            const current = hostsFingerprint();
+            if (current === '' || current === lastHostsFingerprint) return undefined;
+            lastHostsFingerprint = current;
+            return syncHostsAndIde();
         };
 
         const refreshIdeTools = async () => {
@@ -1302,6 +1498,27 @@ export default {
          *
          * @param {ReadonlyArray<{ project: { path: string, server: string }, port: number }>} bindings
          */
+        /**
+         * 工具目录的接管：删隐藏工具、去强制参数、换描述。
+         *
+         * **必须晚于 MCP 的 tool source 注册**：transform 按注册顺序重放，早于 MCP 的 `add`
+         * 就成了空操作（实测：Code Mode 的 catalog 里 `git_status` 仍在）。
+         * MCP 的 source 不是 `ctx.mcp.transform` 时装的 —— 它在**连接成功、发现工具**之后才注册，
+         * 所以这里要等 `waitForIdeTools()` 看到工具之后再注册自己，顺序才在 MCP 之后。
+         * 只注册一次；之后 MCP 刷新会连同我们的 transform 一起重放。
+         */
+        const ensureToolOverrides = async () => {
+            if (toolTransformRegistration || typeof ctx.tool?.transform !== 'function') return;
+            // 工具还没出现 = MCP 的 source 还没装；此时注册的 transform 会排在它前面，等于空操作。
+            if (!(await hasIdeTools())) return;
+            toolTransformRegistration = await ctx.tool.transform((editor) => {
+                removeHiddenIdeTools(editor, HIDDEN_IDE_TOOL_SUFFIXES, prefixes());
+                hideForcedArguments(editor, prefixes());
+                // IDE 自带工具的描述整段替换：只在原文说错、或关键事实没说时改。
+                applyDescriptionOverrides(editor, prefixes());
+            });
+        };
+
         const activateIde = async (bindings) => {
             const mcpRegistration = await ctx.mcp.transform((editor) => {
                 for (const binding of bindings) {
@@ -1312,24 +1529,34 @@ export default {
                 }
             });
             registrations = [mcpRegistration];
-            return refreshIdeTools();
+            activeBindings = bindings.map((binding) => ({
+                port: binding.port,
+                projectPath: binding.project.path,
+            }));
+            const ready = await refreshIdeTools();
+            if (ready) {
+                await ensureToolOverrides();
+                startContextPoll();
+            }
+            return ready;
         };
 
         /**
          * 重连一次，返回这次连接走到了哪一步：
          * - `ready`：工具目录 + root 环境变量都到位；
          * - `tools`：server 注册了，但工具目录没落地；
-         * - `env`：工具可用，但 `get_project_env` 没取到；
+         * - `env`：工具可用，但 `get_project_context` 没取到；
          * - `offline`：有配置，但这次探测证明 IDE 端连不上/没服务这个项目；
          * - `none`：没有可连的项目 / 未配置 / 本次不探测。
          *
          * `offline` 与 `none` 必须分开：`none` 是"不用连"，`offline` 是"该连但连不上"。
          * 混在一起正是之前"每条消息都从零重试、失败后被静默丢掉"的根源。
          *
-         * @param {{ probeIde?: boolean, budgetMs?: number }} [options]
+         * @param {{ probeIde?: boolean, budgetMs?: number, force?: boolean }} [options]
+         *   `force` 只影响“要不要重建注册”，不会绕过拉起限制。
          * @returns {Promise<'ready' | 'tools' | 'env' | 'busy' | 'offline' | 'none'>}
          */
-        const reconcileOnce = async ({probeIde = true, budgetMs} = {}) => {
+        const reconcileOnce = async ({probeIde = true, budgetMs, force = false} = {}) => {
             if (disposed) return 'none';
 
             // 未配置：没有任何项目要接入。
@@ -1372,6 +1599,22 @@ export default {
                 return 'none';
             }
             const bindings = [{project, port: probe.port}];
+            // 快路径：绑定没变、不是用户强制重连、也没有掉线标记，且工具其实还在 ——
+            // 不要为了再注册一遍去断一次 MCP 连接。busy 重试成功、重复 reconcile 都会
+            // 走到这里。
+            const sameBinding = activeBindings.length === 1
+                && activeBindings[0].port === probe.port
+                && sameProjectPath(activeBindings[0].projectPath, project.path);
+            if (!force && !needsRebuild && sameBinding && await hasIdeTools()) {
+                if (!(await loadProjectEnv())) {
+                    recordProbeFailure('env');
+                    scheduleBusyRetry(project.path);
+                    return 'env';
+                }
+                needsRebuild = false;
+                resetProbeFailures();
+                return 'ready';
+            }
 
             // Always tear the servers down and register them again. OpenCode's reconcile
             // SKIPS a re-`set` whose config is unchanged, so re-registering without a
@@ -1395,6 +1638,7 @@ export default {
                 scheduleBusyRetry(project.path);
                 return 'env';
             }
+            needsRebuild = false;
             resetProbeFailures();
             return 'ready';
         };
@@ -1514,7 +1758,7 @@ export default {
             // 钳制，一排"开着但不应答"的端口会各吃满一次 initialize 超时，单次扫描
             // 最多 20 × 5s，远超调用方给的总预算。
             const deadline = Date.now() + remainingMs;
-            // 两段预算：initialize 只判"端点在不在"（短、失败要快），get_project_env 才
+            // 两段预算：initialize 只判"端点在不在"（短、失败要快），get_project_context 才
             // 判"项目在不在"（要碰项目模型，冷启动就是慢）。
             //
             // 单次尝试有自己的上限，否则第一次 `busy` 就会把整个预算吃光，"重试"永远
@@ -1778,7 +2022,7 @@ export default {
          * @param {{ onUnavailable?: (result: IdeCommandResult) => Promise<boolean> }} [options]
          * @returns {Promise<IdeCommandResult>}
          */
-        const runOpenInIdea = async ({onUnavailable, budgetMs, force} = {}) => {
+        const runOpenInIdea = async ({onUnavailable, budgetMs, force, rebuild = false} = {}) => {
             const project = currentProject();
             if (!project) return {status: 'not-configured'};
             const result = await ensureProject(project, {onUnavailable, budgetMs, force});
@@ -1794,7 +2038,9 @@ export default {
             try {
                 // 重新探测一次并注册：ensureProject 只保证 IDE 就绪，注册要按"现在真的
                 // 打开着这个项目"重来一遍，这样 `/open-in-ide` 每次都是同一套结果。
-                stage = await reconcile({probeIde: true, budgetMs});
+                // `rebuild` 只影响“要不要重建注册”：传输层报错时工具快照可能还在，
+                // 但客户端连接已经坏了，必须重建；它不会像 force 那样绕过拉起限制。
+                stage = await reconcile({probeIde: true, budgetMs, force: force || rebuild});
             } catch {
                 // capability load is best effort; feedback still matters
             }
@@ -1922,10 +2168,11 @@ export default {
             }
         };
 
-        // The shipped skills are static knowledge (`skills/<id>/SKILL.md`) that write
-        // a project's own rules into its `AGENTS.md`: `idea-run-config-manager` owns the
-        // run configurations themselves (creating / editing them) and the single archive
-        // block that records which ones exist and how they are run.
+        // The shipped skills are static knowledge (`skills/<id>/SKILL.md`):
+        // `run-config-manager` owns the run configurations themselves (creating / editing
+        // them), `workflow-manager` turns repeatable processes into `workflow-*` skills.
+        // Operational knowledge (before/after run, hot reload, authorization) lives in
+        // those workflows, not in an `AGENTS.md` archive block.
         //
         // They are registered **once, when the plugin loads** — with no condition on
         // the project config and none on the IDE's tool catalog. That is a deliberate
@@ -2000,6 +2247,9 @@ export default {
                         // 注销全部 server。走串行化的 reconcile，所以在飞的重建（另一个
                         // `/open-in-ide`、请求期自愈）不会在配置已删之后再注册回来。
                         await reconcile({probeIde: false});
+                        // 插件自己的 MCP session 也一起关掉；否则它会一直挂到空闲过期。
+                        void closeIdeSession(portFor(), projectPath).catch(() => {
+                        });
                         await sendFeedback(input, {
                             status: 'deleted',
                             ...(cleared ? {} : {
@@ -2008,103 +2258,12 @@ export default {
                         });
                     },
                 });
-                // 双向对齐：IDE 的 SSH 配置写回 hosts.json，hosts.json 的 deployment 推到 IDE。
-                // IDE 没开时整条命令直接失败 —— 两个方向都需要 IDE。
-                editor.add({
-                    name: 'remote-config-sync',
-                    description: '双向对齐 IDE 与 hosts.json：SSH 配置写回，deployment 推到 IDE 的 Deployment 面板',
-                    execute: async (input) => {
-                        let servers;
-                        try {
-                            servers = await fetchIdeServers();
-                        } catch (error) {
-                            const detail = error instanceof Error ? error.message : String(error);
-                            const hint = detail.includes('/open-in-ide') ? '' : ' 若 IDE 未连接，先执行 /open-in-ide。';
-                            await sendFeedback(input, {
-                                status: 'sync-failed',
-                                message: '读取 IDE 的 SSH 配置失败：' + detail + hint,
-                            });
-                            return;
-                        }
-
-                        let result;
-                        try {
-                            result = syncRemoteConfig({projectPath, servers});
-                        } catch (error) {
-                            await sendFeedback(input, {
-                                status: 'sync-failed',
-                                message: `写入 hosts.json 失败：${error instanceof Error ? error.message : String(error)}`,
-                            });
-                            return;
-                        }
-
-                        const pushed = [];
-                        const failures = [...result.invalid.map((entry) => entry.message)];
-                        for (const entry of result.invalid) {
-                            deploymentPushStatus.set(entry.deployment, `未推到 IDE：${entry.message}`);
-                        }
-                        for (const target of result.syncTargets) {
-                            const outcome = await pushDeploymentsWithStatus(target);
-                            if (outcome.ok) pushed.push(outcome.pushed);
-                            else failures.push(`${target.server}: ${outcome.message}`);
-                        }
-
-                        // 这次写入的指纹要记下来，否则紧接着的下一次工具调用会再对账一遍。
-                        lastHostsFingerprint = hostsFingerprint();
-                        // 缓存里还是旧的列表，紧接着的 remote_exec 会读不到刚写进去的条目。
-                        await remoteToolset.load({force: true}).catch(() => {});
-
-                        const lines = [
-                            `已对齐 ${result.path}`,
-                            `server：新增 ${result.added} 台 / 更新 ${result.updated} 台 / 保留 ${result.kept} 台，` +
-                            `共 ${result.total} 台`,
-                        ];
-                        if (pushed.length > 0) {
-                            const created = pushed.flatMap((entry) => entry.created);
-                            const updated = pushed.flatMap((entry) => entry.updated);
-                            const unchanged = pushed.flatMap((entry) => entry.unchanged);
-                            lines.push(
-                                `deployment：created ${created.length} / updated ${updated.length} / unchanged ${unchanged.length}`,
-                            );
-                            for (const [label, names] of [
-                                ['created', created],
-                                ['updated', updated],
-                                ['unchanged', unchanged],
-                            ]) {
-                                if (names.length === 0) continue;
-                                lines.push(`  ${label}: ${names.join('、')}`);
-                            }
-                        }
-                        const orphaned = pushed.flatMap((entry) =>
-                            entry.orphaned.map((name) => `${name} (${entry.server})`));
-                        if (orphaned.length > 0) {
-                            lines.push(
-                                `⚠ IDE 里有、hosts.json 没配的 deployment（不会自动删除，需要时在 Deployment 面板手动删）：`,
-                                ...orphaned.map((name) => `  - ${name}`),
-                            );
-                        }
-                        if (result.deploymentCount === 0 && result.invalid.length === 0) {
-                            lines.push('deployment：hosts.json 里还没有配置');
-                        }
-                        if (failures.length > 0) {
-                            lines.push(`⚠ 未推到 IDE ${failures.length} 项：`, ...failures.map((line) => `  - ${line}`));
-                        }
-                        // 这次是用户主动发起的同步：把结果同步到 remote_list_servers 的提示，
-                        // 免得它继续显示上一次自动对账的旧结论。
-                        hostsReconcileFailure = failures.length > 0 ? failures.join('\n') : undefined;
-                        await sendFeedback(input, {
-                            status: failures.length > 0 ? 'sync-partial' : 'synced',
-                            message: lines.join('\n'),
-                        });
-                    },
-                });
-
                 // 三条提示词命令：不执行任何东西，只把"用 remote_* 工具、别自己拼 ssh"这条规则注入会话。
-                // hosts.json / deployment 的完整流程归 `remote-deployment` skill，不在这里再开一条命令。
+                // hosts.json / deployment 的完整流程归 `remote-file-manager` skill，不在这里再开一条命令。
                 // 参数原样附在末尾；没带参数时提示词会要求模型先问清楚。
                 editor.add({
                     name: 'remote-shell',
-                    description: '远程执行模式：引导 AI 用 remote_exec 而不是 ssh',
+                    description: '远程执行模式：引导 AI 走 remote_shell',
                     execute: async (input) => {
                         if (typeof ctx.session?.prompt !== 'function') return;
                         const request = input?.prompt?.text ?? '';
@@ -2129,26 +2288,24 @@ export default {
                     },
                 });
                 editor.add({
-                    name: 'remote-deploy',
-                    description: `远程部署模式：引导 AI 用 ${ideTool('deploy_remote_process')} 同步并启动，而不是手动拼 ssh / scp`,
+                    name: 'docker-deploy',
+                    description: `Docker 部署模式：引导 AI 用 ${ideTool('run_docker')}`,
                     execute: async (input) => {
                         if (typeof ctx.session?.prompt !== 'function') return;
                         // 正文点名的都是 `ide_*` 工具：此刻不存在时不要推荐，否则模型会去调一个
                         // 没有的名字。只做文件同步 / 远程执行不需要 IDE，所以给出另一条路。
                         let ideToolsReady = false;
-                        if (typeof ctx.tool?.list === 'function') {
-                            try {
-                                ideToolsReady = toolIds(await ctx.tool.list()).some((id) => id.startsWith('ide_'));
-                            } catch {
-                                // 工具目录读不到就按"没有"处理
-                            }
+                        try {
+                            ideToolsReady = await ideServing();
+                        } catch {
+                            // 状态读不到就按"没有"处理
                         }
                         if (!ideToolsReady) {
                             await sendFeedback(input, {
                                 status: 'sync-failed',
                                 message: '当前会话里没有 IDE 部署工具。先执行 /open-in-ide 接入 IDE'
-                                    + '（并要求安装 idea-mcp-enhance），再执行 /remote-deploy；'
-                                    + '只想传文件或跑命令时用 /remote-files 与 /remote-shell，它们不需要 IDE。',
+                                    + '（并要求安装 idea-mcp-enhance），再执行 /docker-deploy；'
+                                    + '只想传文件或跑命令时用 /remote-files 与 /remote-shell。',
                             });
                             return;
                         }
@@ -2157,11 +2314,11 @@ export default {
                             await ctx.session.prompt({
                                 ...input.prompt,
                                 sessionID: input.sessionID,
-                                text: remoteDeployPrompt(request),
+                                text: dockerDeployPrompt(request),
                                 metadata: {
                                     displayText: request.trim()
                                         ? `【远程部署同步】${request.trim()}`
-                                        : REMOTE_DEPLOY_DISPLAY,
+                                        : DOCKER_DEPLOY_DISPLAY,
                                     comments: [],
                                 },
                                 delivery: input.delivery,
@@ -2171,10 +2328,116 @@ export default {
                         }
                     },
                 });
-                // 纯文件同步：和部署分开，避免把 remote_upload 当成部署。
+                /**
+                 * 运行 / 配置管理 / workflow 的命令共用这个骨架：可选的 IDE 守卫 + 注入正文。
+                 *
+                 * 守卫看的是 MCP 连接状态（Code Mode 下请求快照里没有 ide_* 工具）。
+                 * workflow 命令不需要 IDE：workflow 可以只用 shell。
+                 */
+                const addPromptCommand = (spec) => {
+                    editor.add({
+                        name: spec.name,
+                        description: spec.description,
+                        execute: async (input) => {
+                            if (typeof ctx.session?.prompt !== 'function') return;
+                            if (spec.needsIde) {
+                                let ready = false;
+                                try {
+                                    ready = await ideServing();
+                                } catch {
+                                    // 状态读不到就按"没有"处理
+                                }
+                                if (!ready) {
+                                    await sendFeedback(input, {
+                                        status: 'sync-failed',
+                                        message: '当前会话里没有 IDE 工具。先执行 /open-in-ide 接入 IDE'
+                                            + `（并要求安装 idea-mcp-enhance），再执行 /${spec.name}。`,
+                                    });
+                                    return;
+                                }
+                            }
+                            const request = input?.prompt?.text ?? '';
+                            try {
+                                await ctx.session.prompt({
+                                    ...input.prompt,
+                                    sessionID: input.sessionID,
+                                    text: spec.build(request),
+                                    metadata: {
+                                        displayText: request.trim()
+                                            ? `【${spec.label}】${request.trim()}`
+                                            : spec.display,
+                                        comments: [],
+                                    },
+                                    delivery: input.delivery,
+                                });
+                            } catch {
+                                // 提示词投递失败不该把命令本身变成错误
+                            }
+                        },
+                    });
+                };
+
+                addPromptCommand({
+                    name: 'run-service',
+                    label: '运行 service',
+                    needsIde: true,
+                    build: runServicePrompt,
+                    display: RUN_SERVICE_DISPLAY,
+                    description: `运行 service：引导 AI 用 ${ideTool('run_service')}`,
+                });
+                addPromptCommand({
+                    name: 'run-job',
+                    label: '运行 job',
+                    needsIde: true,
+                    build: runJobPrompt,
+                    display: RUN_JOB_DISPLAY,
+                    description: `运行 job：引导 AI 用 ${ideTool('run_job')} 并按 runID 续等`,
+                });
+                addPromptCommand({
+                    name: 'run-service-manager',
+                    label: 'service 配置管理',
+                    needsIde: true,
+                    build: serviceManagerPrompt,
+                    display: SERVICE_MANAGER_DISPLAY,
+                    description: 'service 配置管理：增 / 删 / 改 run configuration',
+                });
+                addPromptCommand({
+                    name: 'run-job-manager',
+                    label: 'job 配置管理',
+                    needsIde: true,
+                    build: jobManagerPrompt,
+                    display: JOB_MANAGER_DISPLAY,
+                    description: 'job 配置管理：增 / 删 / 改 run configuration',
+                });
+                addPromptCommand({
+                    name: 'run-docker-manager',
+                    label: 'docker 配置管理',
+                    needsIde: true,
+                    build: dockerManagerPrompt,
+                    display: DOCKER_MANAGER_DISPLAY,
+                    description: 'docker 配置管理：增 / 删 / 改 docker-deploy 配置',
+                });
+                addPromptCommand({
+                    name: 'workflow',
+                    label: '执行 workflow',
+                    needsIde: false,
+                    build: workflowPrompt,
+                    display: WORKFLOW_DISPLAY,
+                    description: '执行 workflow：从 workflow-* skill 里选一个按步骤跑',
+                });
+                addPromptCommand({
+                    name: 'workflow-manager',
+                    label: 'workflow 管理',
+                    needsIde: false,
+                    build: workflowManagerPrompt,
+                    display: WORKFLOW_MANAGER_DISPLAY,
+                    description: 'workflow 管理：增 / 删 / 改 workflow-* skill',
+                });
+
+                // 纯文件同步：和部署分开，避免把文件同步当成部署。
                 editor.add({
                     name: 'remote-files',
-                    description: '远程文件同步模式：引导 AI 用 remote_upload / remote_download，不启动进程',
+                    description: `远程文件同步模式：引导 AI 用 ${ideTool('upload_deployment')} / ${ideTool('download_deployment')}，不启动进程`,
                     execute: async (input) => {
                         if (typeof ctx.session?.prompt !== 'function') return;
                         const request = input?.prompt?.text ?? '';
@@ -2203,10 +2466,8 @@ export default {
         // 注册是常驻的：IDE 没开时它们仍然可用，只是服务器列表退到 hosts.json。
         if (typeof ctx.tool?.transform === 'function') {
             remoteToolsRegistration = await ctx.tool.transform((editor) => {
-                editor.add(remoteExecTool(remoteToolset));
+                editor.add(remoteShellTool(remoteToolset));
                 editor.add(remoteListServersTool(remoteToolset));
-                editor.add(remoteUploadTool(remoteToolset));
-                editor.add(remoteDownloadTool(remoteToolset));
             });
         }
 
@@ -2249,14 +2510,15 @@ export default {
         // a reload). So the snapshot is also the honest answer to "is the IDE
         // serving?".
         if (typeof ctx.session?.hook === 'function') {
-            sessionRegistration = await ctx.session.hook('context', (event) => {
-                const tools = event?.tools;
-                const serving =
-                    tools !== undefined && Object.keys(tools).some((name) => isIdeToolName(name));
+            sessionRegistration = await ctx.session.hook('context', async (event) => {
+                // Code Mode 下请求快照里没有 IDE 工具（只有 `execute`），连接状态以 MCP 为准。
+                const serving = await ideServing();
                 if (serving) {
                     wasServing = true;
-                    removeIdeToolDefinitions(tools, HIDDEN_IDE_TOOL_SUFFIXES, prefixes());
-                } else if (tools !== undefined && config && registrations.length > 0) {
+                    // 兜底：连接是异步建立的，activateIde 那次可能还没看到工具。
+                    // 这里在工具真的出现后再补注册一次（只注册一次）。
+                    await ensureToolOverrides();
+                } else if (config && registrations.length > 0) {
                     // 本实例**注册过** server，而这次请求里没有 IDE 工具 —— 两种形状都该
                     // 立刻重连:
                     //   * `wasServing`：这个会话之前真的带着工具，现在没了（掉线）；
@@ -2349,13 +2611,6 @@ export default {
             //
             // Both halves are deliberately unconditional on the project config: they are
             // properties of the tool call, not of whether this project is IDE-connected.
-            if (typeof ctx.tool?.transform === 'function') {
-                toolTransformRegistration = await ctx.tool.transform((editor) => {
-                    hideForcedArguments(editor, prefixes());
-                    // IDE 自带工具的描述整段替换：只在原文说错、或关键事实没说时改。
-                    applyDescriptionOverrides(editor, prefixes());
-                });
-            }
             if (typeof ctx.tool?.hook === 'function') {
                 toolBeforeRegistration = await ctx.tool.hook('execute.before', async (event) => {
                     if (typeof event?.tool !== 'string') return;
@@ -2441,7 +2696,7 @@ export default {
                         );
                         return;
                     }
-                    const result = await runOpenInIdea();
+                    const result = await runOpenInIdea({rebuild: true});
                     // 这里只关心"工具调用能不能重试"：IDE 连上了（port 有值）就够了。
                     // 环境变量没拉到属于后续 shell 的问题，由 `/open-in-ide` 与自愈去修，
                     // 不该让这次工具调用失去重试的提示。
@@ -2501,6 +2756,9 @@ export default {
                     // best effort
                 }
             }
+            // 插件卸载：关掉本项目复用的 MCP session（best effort，不阻塞卸载）。
+            void closeIdeSession(portFor(), projectPath).catch(() => {
+            });
             if (promptRegistration) {
                 try {
                     await promptRegistration.dispose();
