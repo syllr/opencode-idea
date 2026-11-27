@@ -1,28 +1,32 @@
 ## IDE 工具
 
-- **IDE 工具补原生工具做不到的**：`ide_search_symbol`、`ide_analyze_calls`、
-  `ide_rename_refactoring`、`ide_lint_files` / `ide_get_file_problems`、`ide_build_project`、
-  `ide_apply_patch`、`ide_reformat_file`。IDE 工具只作用于当前项目。
-- **校验**：改一处收尾跑一次 `ide_lint_files`；改一大片 / 动接口 / 动依赖，全部改完跑一次
-  `ide_build_project`；全仓检查只在最后跑一次。
-- **Run configuration**：IDE 里的一个可运行单元，`ide_get_run_configurations` 列出名字，`ide_inspect_run_configuration`
-  看全貌。名字文法 `base@env`（`console-web@ytwin`、`aidata-api@mbp`）：base 是本体，env 是跑在哪台机器。
-- **Remote Process**（`type="RemoteProcess"`）：跑在远端，字段是 server + deployment + command；一次 run =
-  差量同步 deployment + 远端启动。**远程配置不得自行触发，必须用户授权**。
-- **只同步文件 → `remote_upload` / `remote_download`。** Remote Process 的 run 会启动进程，同步只是它的前置动作。
-- **跑哪条工具由配置类型决定**：发布型的远端配置（`RemoteProcess`，部署链的最后一环）用
-  `ide_deploy_remote_process` —— Stop 只关日志、不 kill 远端；其余一律 `ide_rerun_run_configuration` ——
-  Stop 会 kill。不需要按用户话术临场判断。
-- **两者对 server / RemoteProcess 都只代表「已触发」**：`triggered: true` + `started: null` 是正常结果，
-  不是失败。同步 / 上传 / 拉起都在后台跑，按 2s / 4s / 8s / 16s 退避查
-  `ide_list_running_configurations` / `ide_list_remote_processes`，启动日志读 `fullOutputPath`。
-- **增删改 run configuration** 走 `idea-run-config-manager` skill：直接读写项目 `.run/*.run.xml`，
-  写完 `inspect` 检查、再真跑。`ide_list_remote_processes` 返回“没有配置”**不是死路**：按该 skill 的
-  remote-process 模板先建一条，再 inspect、再部署。
-- **Before launch 是独立 Run 会话**：构建 / 另一个配置先跑，通常几秒就结束，之后
-  `ide_list_running_configurations` 里只剩父配置。**列表里看不到构建 ≠ 没执行** ——
-  构建的日志与退出码直接在这些工具的返回里：`ide_rerun_run_configuration` /
-  `ide_deploy_remote_process` 的 `beforeRunTasks[]` / `steps[]`（含 `output` 尾部预览与 `exitCode`），
-  或列表条目上的 `beforeRunTasks[].lastRun`。想看多次构建的历史，用 `ide_inspect_run_configuration`
-  的 `beforeRunTasks[].recentRuns[]`（最多 3 条，最近一次是 `[0]`）。不用去临时目录按时间猜。
-- 启动 / 停止远端进程或部署用上面的 IDE 工具，不要自己拼 `nohup` / `docker run`。
+- **IDE 工具在 Code Mode 里**：只能通过 `execute` 里的 `tools.ide.<tool>` 调用
+  （例如 `tools.ide.run_job({ runConfig: "build" })`），不存在 `ide_<tool>` 这种扁平工具。
+- **IDE 工具补原生工具做不到的**：`tools.ide.search_symbol`、`tools.ide.analyze_calls`、
+  `tools.ide.rename_refactoring`、`tools.ide.lint_files` / `tools.ide.get_file_problems`、`tools.ide.build_project`、
+  `tools.ide.apply_patch`、`tools.ide.reformat_file`。IDE 工具只作用于当前项目。
+- **校验**：改一处收尾跑一次 `tools.ide.lint_files`；改一大片 / 动接口 / 动依赖，全部改完跑一次
+  `tools.ide.build_project`；全仓检查只在最后跑一次。
+- **Run configuration 按「跑起来是什么」分三类**，各有自己的工具：
+  - **service**（常驻进程）：`tools.ide.run_service` / `tools.ide.restart_service` / `tools.ide.stop_service` / `tools.ide.service_status`；
+  - **job**（跑完即退）：`tools.ide.run_job` / `tools.ide.stop_job` / `tools.ide.job_status`；
+  - **docker**（`docker-deploy` 配置）：`tools.ide.run_docker` / `tools.ide.docker_status`。
+  `tools.ide.list_run_configurations` 列配置（可按 `kind` 过滤），`tools.ide.inspect_run_configuration` 看一条的全貌。
+- **job / docker 是「先拿 runID 再续等」**：第一次最多等 15s；没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
+  拿到 `runID` **立刻再调同一个工具**并传回去，插件按 2s → 4s → 8s 退避；不要 sleep、不要重跑。
+  结果已返回后再传同一个 `runID` 会被拒绝。
+- **已在跑 / 已在部署**：`tools.ide.run_service` 返回 `ALREADY_RUNNING`（不杀进程；`force: true` 才停旧起新）；
+  `tools.ide.run_docker` 返回 `ALREADY_DEPLOYING` + 该部署的 `runID`。**Docker 部署没有 force，不能取消。**
+- **Docker 部署的粒度**：`tools.ide.run_docker(runConfig, services?)` 的 `services` 只作用于**本次调用的副本**
+  （`["web","sleeper"]` 只部署这两个服务；`[]` = 全部；不传 = 用配置自己的选择），不会新建或持久化配置。
+- **只同步文件 → `tools.ide.upload_deployment` / `download_deployment`。** 部署会启动 / 重建容器，同步不是部署。
+- **增删改 run configuration** 走 `run-config-manager` skill：直接读写项目 `.run/*.run.xml`，
+  写完 `inspect` 检查、再真跑。三种形态各有管理命令：`/run-service-manager`、`/run-job-manager`、
+  `/run-docker-manager`。
+- **可重复流程**（构建、发布、迁移、批处理）固化成 `workflow-*` skill，用 `/workflow` 执行；
+  跑前跑后、热加载、谁可以触发这些操作知识写在 workflow 里。
+- **Before launch 是独立 Run 会话**：构建 / 另一个配置先跑，通常几秒就结束，之后列表里只剩父配置。
+  **列表里看不到构建 ≠ 没执行** —— 构建的日志与退出码直接在这些工具的返回里（`beforeRunTasks[]`，
+  含 `output` 尾部预览与 `exitCode`）；要看多次历史，用 `tools.ide.inspect_run_configuration` 的
+  `beforeRunTasks[].recentRuns[]`（最多 3 条，最近一次是 `[0]`）。不用去临时目录按时间猜。
+- 启动 / 停止 service / job、部署 Docker 都用上面的 IDE 工具，不要自己拼 `nohup` / `docker run`。
