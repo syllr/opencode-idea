@@ -79,7 +79,7 @@ compose 源上的服务子集有两种写法：
 - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force）；
 - `tools.ide.docker_status(runConfig)` 看单条配置，`tools.ide.list_compose_projects` 看全部项目与服务状态；
   部署成功时 `run_docker` 自己就带 `composeServices`（服务状态 + 容器原文状态），不用再上机器 `docker ps`；
-- 失败时先读返回里的 `Deployment output (tail)`；只有 exit code 时按下一节排查，**不要先改 compose**；
+- 失败时返回里带 `Deployment output (tail)`（部署输出末尾），先读它定位。
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
 
@@ -89,16 +89,18 @@ compose 源上的服务子集有两种写法：
 
 **现象**
 
-- `run_docker` 失败；老版本只回 `` `docker-compose` process finished with exit code 1 ``；
-- 目标机 Docker 日志里是同一条链路：
+- `run_docker` 失败时，返回的 `Deployment output (tail)` 末行附近是：
+
+  ```text
+  target <service>: failed to receive status: rpc error: code = Unavailable ... EOF
+  ```
+
+- 目标机 Docker 守护进程日志里是同一条链路（守护进程侧证据）：
 
   ```text
   level=error msg="healthcheck failed fatally"
     error="session healthcheck failed fatally: Unavailable: connection error: \"only one connection allowed\""
-  target <service>: failed to receive status: rpc error: code = Unavailable ... EOF
   ```
-
-  查法：`journalctl -u docker --since '10 min ago' | grep -i 'only one connection\|healthcheck failed'`。
 
 **原因**
 
