@@ -78,8 +78,48 @@ compose 源上的服务子集有两种写法：
 - 拿到 `runID` 就**立刻再调**并传回去（2s → 4s → 8s 退避），不要 sleep、不要重跑；
 - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force）；
 - `tools.ide.docker_status(runConfig)` 看单条配置，`tools.ide.list_compose_projects` 看全部项目与服务状态；
+  部署成功时 `run_docker` 自己就带 `composeServices`（服务状态 + 容器原文状态），不用再上机器 `docker ps`；
+- 失败时先读返回里的 `Deployment output (tail)`；只有 exit code 时按下一节排查，**不要先改 compose**；
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
+
+## Docker-over-SSH：并行构建会把连接打断
+
+这是 Docker 部署最常见的“不是配置错”的失败。先认它，别去改 compose 文件。
+
+**现象**
+
+- `run_docker` 失败；老版本只回 `` `docker-compose` process finished with exit code 1 ``；
+- 目标机 Docker 日志里是同一条链路：
+
+  ```text
+  level=error msg="healthcheck failed fatally"
+    error="session healthcheck failed fatally: Unavailable: connection error: \"only one connection allowed\""
+  target <service>: failed to receive status: rpc error: code = Unavailable ... EOF
+  ```
+
+  查法：`journalctl -u docker --since '10 min ago' | grep -i 'only one connection\|healthcheck failed'`。
+
+**原因**
+
+Docker server 走 SSH 时，一条 SSH 通道只允许一个连接；而 compose 会**并行**构建多个服务，
+每个构建都要开自己的 BuildKit 会话。两个条件同时成立就整批失败 —— 与 compose 文件、镜像内容、
+插件逻辑都无关；同一份配置换成本地/TCP server 或串行执行就不会出现。
+
+**已实测无效**：只在 run config 里设 `COMPOSE_BAKE=false` 关并行，仍然失败（并发构建不只看 bake），
+不要把它当解法。
+
+**按可靠性排序的处理**
+
+1. **部署时不构建**（最稳）：镜像在 CI / 本机构建并推到 registry，compose 只写 `image:`，部署只做 `up`。
+   没有 build 就没有并发 BuildKit 会话。
+2. **换连接方式**：Docker server 从 SSH 改成 TCP/TLS。
+3. **拆成单服务部署**：一次只 `run_docker({ runConfig, services: ["一个服务"] })`，把并发构建压到 1，
+   其余服务逐个来。慢，但不用改基础设施；`depends_on` 拉起的依赖仍可能带一次构建。
+4. **在目标机顺序构建**：目标机上本来就有源码时，先 `docker compose build <svc1> <svc2>`（串行）
+   再部署。
+
+失败是并发确定性触发的：不要“重跑一次说不定好了”，重跑前先按上面的方式减少并发。
 
 ## 常见错误
 
@@ -88,4 +128,5 @@ compose 源上的服务子集有两种写法：
 | 把 `server-name` 写成 hosts.json 的 deployment 名 | deployment 是 SFTP 同步目标 | 用 IDE 里 Docker server 的名字 |
 | `sourceFilePath` 写绝对路径 | 项目文件在 IDE 里统一存相对路径 | 相对项目根，如 `docker/compose.yml` |
 | 为每种服务组合各建一条配置 | `.run` 会越堆越多 | 一条整项目配置 + `tools.ide.run_docker({ ..., services: [...] })` |
+| 看到 `only one connection allowed` 就改 compose / 换镜像 | 是 Docker-over-SSH 的并发构建限制 | 按上一节去掉部署期 build，或换 TCP/TLS、拆单服务 |
 | 用 `/remote-deploy` 或 `tools.ide.deploy_remote_process` | 那个命令与工具已移除 | `/docker-deploy`、`tools.ide.run_docker` |
