@@ -123,6 +123,14 @@ Docker server 走 SSH 时，一条 SSH 通道只允许一个连接；而 compose
 
 失败是并发确定性触发的：不要“重跑一次说不定好了”，重跑前先按上面的方式减少并发。
 
+### 局部发布（`services` 子集）卡在 recreate
+
+- **现象**：带 `services` 的部署停在 recreate 阶段，`docker compose` 进程还在但 CPU 空转；
+  同一份配置的全量发布正常。
+- **处理**：局部重建直接在目标机上执行 `docker compose -f <文件> up -d --no-deps <service>`，不走 run config。
+- **已经卡住**：结束残留的 compose 进程后，IDE 可能短暂仍报 `ALREADY_DEPLOYING`（部署记录还没收尾）；
+  等它自己清掉，或用 `tools.ide.docker_status` 确认后再试；一直不消失就重启 IDE。
+
 ## 常见错误
 
 | 写错的 | 为什么错 | 正确写法 |
