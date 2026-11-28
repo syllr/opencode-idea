@@ -38,9 +38,31 @@ description: "维护项目 `.opencode/remote-shell/hosts.json` 里的 deployment
 - `localPath`：相对项目根、必须是子目录、只用 `/`；不能是绝对路径、`~`、`..`、`\`
 - `deployPath`：远端绝对路径，POSIX 写 `/srv/app`，Windows 写 `/C:/app`；
   不能是 `/`、`/C:/` 或含 `..`
-- `exclude`：路径前缀或精确文件；不支持 `*` / `?`；server 级与 deployment 级会合并
+- `exclude`：相对 `localPath` 的路径前缀或精确文件；**不递归**、不支持 `*` / `?`；
+  每个嵌套目录都要单独一条（见下节 `exclude` 的生成）
 - `name`：全局唯一（同一台机器上也不能重名）
 - Windows 远端加 `"shell": "powershell"`
+
+## exclude：按目录逐条写（不递归）
+
+IDE 的 Excluded Paths 只按**字面路径前缀**匹配：`exclude: ["node_modules"]` 只等于
+`<localPath>/node_modules`，`apps/client-web/node_modules` 这种嵌套目录不会自动命中。
+
+新建 / 修改 deployment、改 `localPath`、新增依赖目录之后，都先用脚本扫一遍，把每个嵌套目录
+都写成一条：
+
+```bash
+node assets/scan-excludes.mjs apps node_modules
+# node_modules
+# client-web/node_modules
+# client-web/bundle/node_modules
+```
+
+- 输出是相对 `localPath` 的路径，原样放进 `exclude`；
+- 只扫用户明确要排的目录名。不要顺手排 `dist` / `build` —— 它们可能正是要发布的产物
+  （例如 `workaide-admin` 的 `localPath` 就是 `apps/admin/dist`）；
+- **改 `localPath` 时旧列表不能复用**：所有条目都以旧 `localPath` 为基准，必须重新生成；
+- 新增目录后同理：新出现的 `node_modules` 不会自动排除，重新扫 + 等 10 秒同步。
 
 改完等 10 秒，`remote_list_servers` 里出现 `[已同步到 IDE]` 就生效了。
 
