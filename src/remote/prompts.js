@@ -72,7 +72,7 @@ export function dockerDeployPrompt(request) {
         '   · 只想部署部分服务：传 `services: ["web","sleeper"]` —— 只作用于**本次调用的副本**，',
         '     不会新建或持久化 run configuration；不传 = 用配置自己的选择，`[]` = 所有服务。',
         '3. **代码发布用 `build: true`**：`' + run + '({ runConfig: "…", services?: [...], build: true })`',
-        '   · build=true：IDE 同步 compose 构建上下文（按 .dockerignore 裁剪）→ Compose 构建有 `build:` 段的服务 → up',
+        '   · build=true：IDE 同步 compose 构建上下文（按 .dockerignore 裁剪）→ Compose 构建有 `build:` 段的服务（含其 `depends_on` 依赖）→ up',
         '   · build 默认 false = `--no-build`：只重启已有镜像，源码不会被同步/构建。',
         '     日志里出现 `up --no-build` 只说明这次没构建，**不**表示 docker-deploy 不能构建。',
         '   · 不要用 `upload_deployment` + 远端 `docker compose build` 代替；部署的源码同步和构建',
@@ -109,10 +109,10 @@ export function remoteFilesPrompt(request) {
         '3. 上传 / 下载是同步调用：工具会一直等到 IDE 的传输任务结束才返回，返回后直接看 state（DONE / FAILED / CANCELLED）和 files / failed',
         '4. 同一 deployment 同时只有一个传输；已在跑时默认先等它传完，再传本次的，不会叠出两条并行传输',
         '5. 想立刻用新内容替换正在跑的传输就传 force: true：工具会先取消旧的、等它停下，再起新的',
-        '6. IDE 只传变化过的文件，Excluded Paths 由 IDE 应用；目标端多余文件保留',
+        '6. IDE 按自己的 Deployment 缓存决定传哪些文件（speculative 模式下可能重传未变化文件），Excluded Paths 由 IDE 应用；目标端多余文件保留',
         '7. 远端根目录不存在时 IDE 不会自动创建：先用 remote_shell 建目录，再上传',
         '8. 要部署（构建 + 启动容器）用 /docker-deploy，不要用这个命令',
-        '9. 同步只走这两个工具；部署会启动 / 重建容器，同步只是它的前置动作',
+        '9. 部署的源码同步 / 构建由 docker-deploy 自己做，上传不是部署的前置步骤；这两个工具只用于独立的文件同步',
         '',
         ask
             ? `如果用户没有指定要同步的 deployment，先问清楚再调用，不要自己挑一条。\n\n用户本次的要求：${ask}`

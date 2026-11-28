@@ -90,24 +90,22 @@ compose 源上的服务子集有两种写法：
 
 - `run_configuration_name` 必须与那条 `.run/<名字>.run.xml` 的 `name` 逐字一致，且带同一个 `@env`；
 - `run_configuration_type` 是被挂配置自己的类型 id；
-- compose 的 `build:` 由 Docker 自己执行，Before launch 只负责“compose 文件之外”的产物。
+- compose 的 `build:` 在 `run_docker({ build: true })` 时由 Compose 执行；Before launch 只负责
+  “compose 文件之外”的产物，不能替代 `build: true`。
 
 ## 部署与状态
 
 - `tools.ide.run_docker({ runConfig })`：最多等 15s → `DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
-- 拿到 `runID` 就**立刻再调**并传回去（2s → 4s → 8s 退避），不要 sleep、不要重跑；
-- 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force）；
+- 拿到 `runID` 就**立刻再调**并传回去（500ms → 1s → 2s 退避），不要 sleep、不要重跑；
+- 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**docker-deploy 不能取消（没有 force；
+  `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）**；
 - `tools.ide.docker_status(runConfig)` 看单条配置，`tools.ide.list_compose_projects` 看全部项目与服务状态；
   部署成功时 `run_docker` 自己就带 `composeServices`（服务状态 + 容器原文状态），不用再上机器 `docker ps`；
 - 失败时返回里带 `Deployment output (tail)`（部署输出末尾），先读它定位。
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
 
-## `build`：构建开关
-
-`run_docker` 的 `build` 默认 **false**：按 `--no-build` 执行，只用已有镜像。发布代码时显式传
-`build: true`；只构建 compose 里**有 `build:` 段**的服务，没有 `build:` 的服务始终使用 `image:`。
-日志里出现 `up --no-build` 只说明这次调用没构建，不表示 docker-deploy 不能构建。
+## `build` 细节
 
 - 显式传了 `services` 且 `build: true` 时，每个服务都必须在 compose（含 `include`）里有 `build:`，
   否则调用直接失败，不会触发部署；
@@ -168,7 +166,7 @@ Docker server 走 SSH 时，一条 SSH 通道只允许一个连接；而 compose
 1. **部署时不构建**（最稳）：镜像在 CI / 本机构建并推到 registry，compose 只写 `image:`，部署只做 `up`。
    没有 build 就没有并发 BuildKit 会话。
 2. **换连接方式**：Docker server 从 SSH 改成 TCP/TLS。
-3. **拆成单服务部署**：一次只 `run_docker({ runConfig, services: ["一个服务"] })`，把并发构建压到 1，
+3. **拆成单服务部署**：一次只 `run_docker({ runConfig, services: ["一个服务"], build: true })`，把并发构建压到 1，
    其余服务逐个来。慢，但不用改基础设施；`depends_on` 拉起的依赖仍可能带一次构建。
 4. **在目标机顺序构建**：目标机上本来就有源码时，先 `docker compose build <svc1> <svc2>`（串行）
    再部署。

@@ -144,8 +144,8 @@ server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 
 
 - 同一个 server 复用一条 SSH 连接（空闲 60s 关闭）：`cd` / `export` 仍不跨命令保留，需要目录就传 `workingDirectory`
 - **等待不要用裸 `sleep N`**：有返回值就等返回；有状态就在同一条命令里轮询终态（`sleep 0.5` 只在循环内）；有事件就监听事件，超时只作为失败上界
-- `tools.ide.upload_deployment` 只传变化过的文件，Excluded Paths 由 IDE 应用，远端多余文件保留；远端根目录必须已存在，其下的子目录会自动补
-- `tools.ide.download_deployment` 只拉变化过的文件，本地多余文件保留；本地目标目录必须已存在
+- `tools.ide.upload_deployment` 按 IDE 的 Deployment 缓存决定传哪些文件（speculative 模式下可能重传未变化文件），Excluded Paths 由 IDE 应用，远端多余文件保留；远端根目录必须已存在，其下的子目录会自动补
+- `tools.ide.download_deployment` 同样按缓存决定（可能重拉未变化文件），本地多余文件保留；本地目标目录必须已存在
 - 上传 / 下载是同步调用：返回时 IDE 任务已结束，看 `state`（`DONE` / `FAILED` / `CANCELLED`）和 `files` / `failed`
 - 同一 deployment 已有传输在跑时，默认先等它传完，再传本次的；想立刻用新内容替换就传 `force: true`（先取消旧的、等它停下再起新的）
 - `hosts.json` 的 `exclude` 只按**字面路径**匹配、不递归：每个嵌套的 `node_modules` 都要单独一条；
@@ -169,7 +169,10 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 - `tools.ide.run_service` 已在跑 → `ALREADY_RUNNING`（不杀进程）；`force: true` 才停旧起新
 - `tools.ide.run_job` / `run_docker` 第一次最多等 15s：没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
   拿到 `runID` **立刻再调同一个工具**并传回去，插件按 500ms → 1s → 2s 退避；不要 sleep、不要重跑
-- `tools.ide.run_docker` 在跑 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署没有 force，不能取消**
+- `tools.ide.run_docker` 在跑 → `ALREADY_DEPLOYING` + 它的 `runID`；**docker-deploy 没有 force，不能取消**
+- 代码发布用 `tools.ide.run_docker({ runConfig, services?, build: true })`：docker-deploy 自己同步
+  compose 构建上下文（按 `.dockerignore` 裁剪）并构建有 `build:` 段的服务；`build` 默认 false =
+  `--no-build`，只重启已有镜像。日志里的 `up --no-build` 不代表不能构建
 - 部署会改动目标机器，**必须用户授权才触发**
 
 `docker-deploy` 的粒度是「(Docker server, 源, 可选服务子集)」：
@@ -186,7 +189,7 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 ```
 
 - `sourceFilePath` 相对项目根；`server-name` 是 IDE 的 Docker server
-- 只部署部分服务：`tools.ide.run_docker({ runConfig, services: ["web","sleeper"] })`
+- 只部署部分服务：`tools.ide.run_docker({ runConfig, services: ["web","sleeper"], build: true })`
   —— 只作用于本次调用的副本，**不会新建 / 持久化 run configuration**；`[]` = 全部，不传 = 用配置自己的选择
 - 命名文法 `base@env` 仍然适用：`env` 写 Docker server 名；本机配置不写 `@env`；
   构建 + 部署两条时构建配置叫 `{应用}-build@{env}`
