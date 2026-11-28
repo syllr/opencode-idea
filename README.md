@@ -139,16 +139,15 @@ server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 
 | --- | --- |
 | `remote_list_servers` | 服务器 + deployment；带 `[IDE]` / `[项目]` / `[全局]` 来源、`⚠`、推送状态 |
 | `remote_shell` | 在远端执行一条命令；15 秒内没结束返回 `runID`，续查按 500ms → 1s → 2s 退避 |
-| `tools.ide.upload_deployment` | 本地目录 → 远端目录；同一 deployment 单飞，15 秒没传完返回 `transferID`，传回去继续等 |
-| `tools.ide.download_deployment` | 远端目录 → 本地目录；单飞与续等规则相同 |
+| `tools.ide.upload_deployment` | 本地目录 → 远端目录；同步等到传完，同一 deployment 单飞，`force: true` 取消旧的并替换 |
+| `tools.ide.download_deployment` | 远端目录 → 本地目录；同样同步等待、单飞、支持 `force` |
 
 - 同一个 server 复用一条 SSH 连接（空闲 60s 关闭）：`cd` / `export` 仍不跨命令保留，需要目录就传 `workingDirectory`
 - **等待不要用裸 `sleep N`**：有返回值就等返回；有状态就在同一条命令里轮询终态（`sleep 0.5` 只在循环内）；有事件就监听事件，超时只作为失败上界
 - `tools.ide.upload_deployment` 只传变化过的文件，Excluded Paths 由 IDE 应用，远端多余文件保留；远端根目录必须已存在，其下的子目录会自动补
 - `tools.ide.download_deployment` 只拉变化过的文件，本地多余文件保留；本地目标目录必须已存在
-- 同一 deployment 已有上传在跑时，再调用只会返回在跑的那一条（`triggered: false`），不会叠出第二条传输；
-  想用新内容替换旧传输就传 `force: true`：它会先取消旧传输、等它停下，再起新的
-- 要传新改的文件又不急，等旧传输结束后再触发即可（运行中的传输用的是它启动时的文件列表）
+- 上传 / 下载是同步调用：返回时 IDE 任务已结束，看 `state`（`DONE` / `FAILED` / `CANCELLED`）和 `files` / `failed`
+- 同一 deployment 已有传输在跑时，默认先等它传完，再传本次的；想立刻用新内容替换就传 `force: true`（先取消旧的、等它停下再起新的）
 
 ## Run Configuration / Docker 部署
 
