@@ -104,6 +104,11 @@ compose 源上的服务子集有两种写法：
 - 失败时返回里带 `Deployment output (tail)`（部署输出末尾），先读它定位。
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
+- **`tools.ide.*` 完全不存在 / 调用报 not available**：这是 **IDE MCP 连接**断了（IDE 重启、插件重装、
+  会话断开），用 `/open-in-ide` 重连或等插件自动重连；**不是 Docker server 断了**，重连 Docker server
+  不会恢复 `tools.ide`。
+- **`run_docker` 能调用、但报 Docker server / connection 错误**：这才是 Docker server 断开，
+  在 IDE 的 Services 面板重连 Docker server。
 
 ## `build` 细节
 

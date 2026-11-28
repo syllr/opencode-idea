@@ -52,6 +52,8 @@ job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结�
 1. **确认 Docker server**。`server-name` 取自 IDE 里配置好的 Docker server（SSH 或本地）。
    缺 server 就请用户在 IDE 里加，不要编名字。compose 构建上下文的源码由 `run_docker({ build: true })`
    同步；只有容器运行期挂载的额外文件才用 `remote-file-manager` 同步，不要先上传源码。
+   前置判断：`tools.ide.*` 全部不可用 = **IDE MCP 连接**断了，用 `/open-in-ide` 重连（重连 Docker server
+   不解决）；`tools.ide` 在、只有 Docker 报连接错误 = Docker server 断了，在 Services 面板重连。
 2. **产物型应用先建构建配置**（可选）。需要先打包前端 / 编译二进制时，建 `{应用}-build@{env}`，
    产物落进 compose 的构建上下文；compose 自己的 `build:` 在 `run_docker({ build: true })` 时由
    Compose 执行，Before launch 只负责 compose 之外的产物。
