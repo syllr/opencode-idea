@@ -17,6 +17,9 @@ tools.ide.run_docker({ runConfig, services: ["agent-server"], build: true })
   服务 → `up` 重建容器；
 - `build` 默认 **false** = `--no-build`，只重启已有镜像，源码不会被同步 / 构建；
 - 日志里出现 `up --no-build` 只说明**这次**没构建，不代表 docker-deploy 不能构建；
+- **构建范围 = 本次选中的服务 + 它们的 `depends_on` 依赖**。传 `services: ["agent-server"]` 时，
+  如果 `agent-server` 依赖 `platform`，`platform` 也会被构建 / 重建；无关的 build 服务不会构建
+  （已用 `a` / `b` / `c(depends_on a)` 探针实测：只选 `a` 时 b、c 不动，只选 `c` 时 a、c 重建）；
 - **不要**用 `upload_deployment` + 远端 `docker compose build` + `run_docker` 拼一条路：
   源码同步与构建由 docker-deploy 自己完成；upload 只用于「只同步文件、不部署」的场景。
 
