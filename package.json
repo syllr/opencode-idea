@@ -8,6 +8,7 @@
     "index.js",
     "src/index.js",
     "src/plugin.js",
+    "src/run-prompts.js",
     "src/tool-guidance.template.md",
     "src/ide-guidance.template.md",
     "src/ide-projects.js",
