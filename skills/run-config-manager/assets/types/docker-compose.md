@@ -115,9 +115,10 @@ compose 源上的服务子集有两种写法：
 
 发布顺序：
 
-1. 只改应用代码 → `run_docker({ runConfig, services: [...], build: true })`，只构建并重建这些服务；
-2. 改了 SQL / provision / platform → 先让包含 platform 的部署 `build: true`（例如 `ubuntu-data`），
-   再发应用；`build: false` 会复用旧 platform 镜像，迁移会跑旧代码；
+1. 只改应用代码 → `run_docker({ runConfig, services: [...], build: true })`，只构建并重建这些服务
+   （含它们的 `depends_on` 依赖）；
+2. 改了 SQL / provision / platform → 先让包含 platform 的部署 `build: true`（例如全量 `ubuntu`，
+   或单独针对 platform 的配置），再发应用；`build: false` 会复用旧 platform 镜像，迁移会跑旧代码；
 3. 镜像已经构建过、只想重启 → `build: false`。
 
 全量发布的成本：不传 `services` 时会对所有服务执行 build/up（`pull_policy: build` 的服务全部重建），
