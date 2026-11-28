@@ -100,11 +100,13 @@ export function remoteFilesPrompt(request) {
         '',
         '1. deployment 名不确定 → 先调 remote_list_servers（每条 mapping 显示 本地 ↔ 远程）',
         `2. 上传 → ${ideTool('upload_deployment')}；下载 → ${ideTool('download_deployment')}`,
-        '3. 传输由 IDE 的后台任务执行：进度、文件数、结果都在 IDE 的 File Transfer 面板里，工具只返回「已触发」',
-        '4. IDE 只传变化过的文件，Excluded Paths 由 IDE 应用；目标端多余文件保留',
-        '5. 远端根目录不存在时 IDE 不会自动创建：先用 remote_shell 建目录，再上传',
-        '6. 要部署（构建 + 启动容器）用 /docker-deploy，不要用这个命令',
-        '7. 同步只走这两个工具；部署会启动 / 重建容器，同步只是它的前置动作',
+        '3. 传输由 IDE 的后台任务执行：工具最多等 15 秒，没结束会返回 transferID —— 用同一个工具并传 transferID 继续等，不要重新触发',
+        '4. 同一 deployment 同时只有一个上传；已在跑时再调用只会接上那一条（triggered: false），不会叠出第二条全量传输',
+        '5. 要用新内容替换正在跑的传输就传 force: true：工具会先取消旧的、等它停下，再起新的',
+        '6. IDE 只传变化过的文件，Excluded Paths 由 IDE 应用；目标端多余文件保留',
+        '7. 远端根目录不存在时 IDE 不会自动创建：先用 remote_shell 建目录，再上传',
+        '8. 要部署（构建 + 启动容器）用 /docker-deploy，不要用这个命令',
+        '9. 同步只走这两个工具；部署会启动 / 重建容器，同步只是它的前置动作',
         '',
         ask
             ? `如果用户没有指定要同步的 deployment，先问清楚再调用，不要自己挑一条。\n\n用户本次的要求：${ask}`

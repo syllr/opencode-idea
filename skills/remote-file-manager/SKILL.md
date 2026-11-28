@@ -61,7 +61,12 @@ host / port / username / password / 私钥文件都在 **IDE 的 SSH Configurati
 
 ## 注意
 
-- 上传 / 下载是异步触发，`triggered: true` 不代表成功；关键产物用 `remote_shell` 校验大小 / md5
+- 上传 / 下载同一 deployment 单飞：已在跑时再调用只会接上那一条（`triggered: false`），
+  不会叠出第二条全量传输；15 秒没结束就按返回的 `transferID` 继续等，别重新触发
+- 要用新内容替换正在跑的传输：传 `force: true`，工具会先取消旧的、等它停下再起新的；
+  取消超时不会硬起第二条，会返回 `[transfer_busy]`
+- 结束时看 `state`：`DONE` 才代表传完；`FAILED` 时 `failed` 是失败文件数，关键产物再用
+  `remote_shell` 校验大小 / md5
 - 远端 root 目录必须已存在（插件只补 root 下面的子目录）
 - IDE 不传空目录、不保留权限；win10 + OpenSSH 不支持非 ASCII 文件名
 - 列表里的 `[未推到 IDE：…]` 就是没同步成功的原因，按提示改 `hosts.json`
