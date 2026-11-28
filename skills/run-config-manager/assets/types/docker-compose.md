@@ -83,6 +83,24 @@ compose 源上的服务子集有两种写法：
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
 
+## `build`：构建开关
+
+`run_docker` 的 `build` 默认 **false**：按 `--no-build` 执行，只用已有镜像。只有显式 `build: true` 才构建，
+而且只构建 compose 里**有 `build:` 段**的服务；没有 `build:` 的服务始终使用 `image:`。
+
+- 显式传了 `services` 且 `build: true` 时，每个服务都必须在 compose（含 `include`）里有 `build:`，
+  否则调用直接失败，不会触发部署；
+- `services` 里的名字会在触发前校验，拼错立即报错并列出可用服务；
+- `build: false` 且镜像不存在时，compose 明确失败（`No such image`），不会回退成构建；
+- `build` 只对 compose 源有效。
+
+发布顺序：
+
+1. 只改应用代码 → `run_docker({ runConfig, services: [...], build: true })`，只构建并重建这些服务；
+2. 改了 SQL / provision / platform → 先让包含 platform 的部署 `build: true`（例如 `ubuntu-data`），
+   再发应用；`build: false` 会复用旧 platform 镜像，迁移会跑旧代码；
+3. 镜像已经构建过、只想重启 → `build: false`。
+
 ## Docker-over-SSH：并行构建会把连接打断
 
 这是 Docker 部署最常见的“不是配置错”的失败。先认它，别去改 compose 文件。
