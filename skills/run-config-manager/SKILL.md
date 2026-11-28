@@ -28,7 +28,7 @@ IDE 侧只有读和跑：`tools.ide.list_run_configurations` 列出现有配置�
 job → `tools.ide.run_job`（等退出并回 `exitCode`）、docker → `tools.ide.run_docker`。项目侧只需要记这一条。
 
 job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结束返回 `RUNNING` / `DEPLOYING` + `runID`；
-拿到 `runID` 就立刻再调同一个工具并传回去，插件按 500ms → 1s → 2s 退避 —— 不要 sleep、不要重跑。
+拿到 `runID` 就立刻再调同一个工具并传回去，插件按 500ms → 1s → 2s → 5s 退避 —— 不要 sleep、不要重跑。
 
 下面两条是完整路径：本地配置，和 Docker 部署配置。
 
@@ -66,7 +66,7 @@ job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结�
      （含选中服务的 `depends_on` 依赖）并 `up`；
    - `build` 默认 false = `--no-build`，只重启已有镜像；日志里的 `up --no-build` 不代表不能构建；
    - 最多等 15s：`DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
-   - 拿到 `runID` 就立刻再调并传回去（500ms → 1s → 2s 退避），不要 sleep、不要重跑；
+   - 拿到 `runID` 就立刻再调并传回去（500ms → 1s → 2s → 5s 退避），不要 sleep、不要重跑；
    - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force；
      `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）；
    - 失败先看返回里的 `Deployment output (tail)`。出现 `only one connection allowed` / `healthcheck failed`

@@ -96,7 +96,7 @@ compose 源上的服务子集有两种写法：
 ## 部署与状态
 
 - `tools.ide.run_docker({ runConfig })`：最多等 15s → `DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
-- 拿到 `runID` 就**立刻再调**并传回去（500ms → 1s → 2s 退避），不要 sleep、不要重跑；
+- 拿到 `runID` 就**立刻再调**并传回去（500ms → 1s → 2s → 5s 退避），不要 sleep、不要重跑；
 - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**docker-deploy 不能取消（没有 force；
   `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）**；
 - `tools.ide.docker_status(runConfig)` 看单条配置，`tools.ide.list_compose_projects` 看全部项目与服务状态；

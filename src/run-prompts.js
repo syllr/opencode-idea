@@ -65,7 +65,7 @@ export function runJobPrompt(request) {
         `1. 配置名不确定 → 先调 ${list}({ kind: "job" })；要看全貌用 ${inspect}。不要猜名字。`,
         `2. 运行 → ${run}({ runConfig })`,
         '   · 最多等 15s：退出就返回 `exitCode` 与输出',
-        '   · 还在跑 → `RUNNING` + `runID`：**立刻再调同一个工具并传 `runID`**（插件按 500ms → 1s → 2s 退避），',
+        '   · 还在跑 → `RUNNING` + `runID`：**立刻再调同一个工具并传 `runID`**（插件按 500ms → 1s → 2s → 5s 退避），',
         '     不要 sleep、不要重跑；结果已返回后再传同一个 runID 会被拒绝',
         `3. 状态 / 停止 → ${status}、${running}；停止用 ${stop}`,
         '4. 已在跑默认返回 `ALREADY_RUNNING`（不杀正在跑的构建）；确实要替换用 `force: true`',

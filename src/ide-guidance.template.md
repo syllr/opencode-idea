@@ -13,7 +13,7 @@
   - **docker**（`docker-deploy` 配置）：`tools.ide.run_docker` / `tools.ide.docker_status`。
   `tools.ide.list_run_configurations` 列配置（可按 `kind` 过滤），`tools.ide.inspect_run_configuration` 看一条的全貌。
 - **job / docker 是「先拿 runID 再续等」**：第一次最多等 15s；没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
-  拿到 `runID` **立刻再调同一个工具**并传回去，插件按 500ms → 1s → 2s 退避；不要 sleep、不要重跑。
+  拿到 `runID` **立刻再调同一个工具**并传回去，插件按 500ms → 1s → 2s → 5s 退避；不要 sleep、不要重跑。
   结果已返回后再传同一个 `runID` 会被拒绝。
 - **已在跑 / 已在部署**：`tools.ide.run_service` 返回 `ALREADY_RUNNING`（不杀进程；`force: true` 才停旧起新）；
   `tools.ide.run_docker` 返回 `ALREADY_DEPLOYING` + 该部署的 `runID`。**Docker 部署没有 force，不能取消。**
