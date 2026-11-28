@@ -85,8 +85,6 @@ export function dockerDeployPrompt(request) {
         `5. 看状态 / 排查 → ${status}({ runConfig })、${compose}({})`,
         '   · 部署长时间停在 DEPLOYING、远端没有容器：多半是 Docker-over-SSH 连接断了，',
         '     让用户重启 IDE（或先在 Services 面板重连 Docker server）',
-        '   · **`tools.ide.*` 不存在 / 报 not available**：是 IDE MCP 连接断了（IDE 重启、插件重装），',
-        '     用 `/open-in-ide` 重连或等自动重连；**不是 Docker server 断了**，重连 Docker server 不解决',
         '6. 只要文件同步、不部署 → 用 `/remote-files`（上传 ≠ 部署）',
         '',
         ask
