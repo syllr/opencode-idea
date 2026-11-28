@@ -79,7 +79,7 @@ export function dockerDeployPrompt(request) {
         '     由 docker-deploy 自己完成，只改代码时一条 `build: true` 调用就够。',
         `4. 部署 → ${run}({ runConfig: "…", services?: ["web", "sleeper"], build: true })`,
         '   · 最多等 15s：到终态返回 `DEPLOYED` / `FAILED`；还在跑返回 `DEPLOYING` + `runID`',
-        `   · 拿到 \`runID\` 就**立刻再调** ${run} 并传同一个 \`runID\`；插件在服务端按 500ms → 1s → 2s → 5s 退避，`,
+        `   · 拿到 \`runID\` 就**立刻再调** ${run} 并传同一个 \`runID\`；插件在服务端按 500ms → 1s → 2s → 4s → 8s 退避，`,
         '     **不要 sleep、不要重跑、不要新起一次部署**；结果已返回后再传同一个 runID 会被拒绝',
         '   · 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；Docker 部署**不能取消**（没有 force）',
         `5. 看状态 / 排查 → ${status}({ runConfig })、${compose}({})`,
