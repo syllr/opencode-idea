@@ -21,14 +21,13 @@ description: "管理本项目的 run configuration：新建 / 修改 / 删除 / 
 IDE 侧只有读和跑：`tools.ide.list_run_configurations` 列出现有配置（可按 `kind` 过滤），
 `tools.ide.inspect_run_configuration` 看一条的全貌，`tools.ide.run_service` / `tools.ide.run_job` 起 service / job，
 `tools.ide.run_docker` 部署 docker 配置，`tools.ide.service_status` / `tools.ide.job_status` / `tools.ide.docker_status`
-看结果。连 `tools.ide.list_run_configurations` 都调不到，说明项目还没接入 IDE，让用户执行 `/open-in-ide`；
-在那之前不要手写文件假装做完。
+看结果。连 `tools.ide.list_run_configurations` 都调不到，说明项目还没接入 IDE；先让用户执行 `/open-in-ide`，再写文件。
 
 **选哪条工具由形态决定**：service → `tools.ide.run_service`（在跑就返回 `ALREADY_RUNNING`，`force: true` 才停旧起新）、
 job → `tools.ide.run_job`（等退出并回 `exitCode`）、docker → `tools.ide.run_docker`。项目侧只需要记这一条。
 
 job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结束返回 `RUNNING` / `DEPLOYING` + `runID`；
-拿到 `runID` 就立刻再调同一个工具并传回去，插件按 500ms → 1s → 2s → 4s → 8s 退避 —— 不要 sleep、不要重跑。
+拿到 `runID` 就立刻再调同一个工具并传回去，插件按 500ms → 1s → 2s → 4s → 8s 退避 —— 继续用同一个 runID 续等。
 
 下面两条是完整路径：本地配置，和 Docker 部署配置。
 
@@ -50,15 +49,15 @@ job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结�
 `tools.ide.run_docker` 拿。
 
 1. **确认 Docker server**。`server-name` 取自 IDE 里配置好的 Docker server（SSH 或本地）。
-   缺 server 就请用户在 IDE 里加，不要编名字。compose 构建上下文的源码由 `run_docker({ build: true })`
-   同步；只有容器运行期挂载的额外文件才用 `remote-file-manager` 同步，不要先上传源码。
+   缺 server 就请用户在 IDE 里加，server 名从 IDE 已有配置里选。compose 构建上下文的源码由 `run_docker({ build: true })`
+   同步；只有容器运行期挂载的额外文件才用 `remote-file-manager` 同步。
 2. **产物型应用先建构建配置**（可选）。需要先打包前端 / 编译二进制时，建 `{应用}-build@{env}`，
    产物落进 compose 的构建上下文；compose 自己的 `build:` 在 `run_docker({ build: true })` 时由
    Compose 执行，Before launch 只负责 compose 之外的产物。
 3. **写部署配置**。`{应用}@{env}`，模板见 [docker-compose](assets/types/docker-compose.md)：
    `type="docker-deploy"`、`factoryName="docker-compose.yml"`、`server-name`、`sourceFilePath`（相对项目根）。
-   服务子集**不要**为每种组合各写一条配置：需要时用 `tools.ide.run_docker({ runConfig, services: [...] })`
-   按次覆盖（只作用于本次调用的副本，不落盘）。确实要固定子集时才在 `<settings>` 里写 `services` 列表。
+   服务子集用 `tools.ide.run_docker({ runConfig, services: [...] })` 按次覆盖（只作用于本次调用的
+   副本，不落盘）；确实要固定子集时才在 `<settings>` 里写 `services` 列表。
 4. **静态检查**。`tools.ide.inspect_run_configuration`：`typeKnown` / `canRun` / `warnings`；
    docker 配置的 `options` 里能看到 `sourceFilePath`（以及显式写了的 `services`）。
 5. **部署**。代码发布用 `tools.ide.run_docker({ runConfig, services?, build: true })`：
@@ -66,7 +65,7 @@ job / docker 是「先拿 runID 再续等」：第一次最多等 15s，没结�
      （含选中服务的 `depends_on` 依赖）并 `up`；
    - `build` 默认 false = `--no-build`，只重启已有镜像；日志里的 `up --no-build` 不代表不能构建；
    - 最多等 15s：`DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
-   - 拿到 `runID` 就立刻再调并传回去（500ms → 1s → 2s → 4s → 8s 退避），不要 sleep、不要重跑；
+   - 拿到 `runID` 就立刻再调并传回去（500ms → 1s → 2s → 4s → 8s 退避），继续用同一个 runID 续等；
    - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force；
      `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）；
    - 失败先看返回里的 `Deployment output (tail)`。出现 `only one connection allowed` / `healthcheck failed`

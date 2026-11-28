@@ -25,7 +25,7 @@
   `up --no-build` **不代表** docker-deploy 不能构建。`services` 同时收敛构建范围，但会连带构建 /
   重建它的 `depends_on` 依赖。**不要**用 `upload_deployment` + 远端 `docker compose build` 代替部署。
 - **只同步文件（不部署）→ `tools.ide.upload_deployment` / `download_deployment`。** 部署会同步构建上下文、
-  构建并重建容器，同步文件不是部署。
+  构建并重建容器；只同步文件用 upload。
 - **增删改 run configuration** 走 `run-config-manager` skill：直接读写项目 `.run/*.run.xml`，
   写完 `inspect` 检查、再真跑。三种形态各有管理命令：`/run-service-manager`、`/run-job-manager`、
   `/run-docker-manager`。

@@ -32,15 +32,15 @@ export function runServicePrompt(request) {
     const status = ideTool('service_status');
     const running = ideTool('list_running_services');
     return [
-        `【运行 service】都走 IDE 工具，不要自己拼启动命令。`,
+        `【运行 service】都走 IDE 工具。`,
         '',
-        `1. 配置名不确定 → 先调 ${list}({ kind: "service" })；要看全貌用 ${inspect}。不要猜名字。`,
+        `1. 配置名不确定 → 先调 ${list}({ kind: "service" })；要看全貌用 ${inspect}。配置名从列表里选。`,
         `2. 启动 → ${run}({ runConfig })`,
-        '   · 只等「启动被触发」，进程起没起要查状态，不要在这里判断成功',
+        '   · 只等「启动被触发」，进程起没起以 `service_status` 为准',
         '   · 已在跑 → `ALREADY_RUNNING`（**不杀进程**）；确实要替换用 `force: true`，或显式调用 restart',
         `3. 状态 / 停止 → ${status}、${running}；停止用 ${stop}`,
-        '4. 显式重启（会杀旧实例）→ 只在用户要求或改完代码需要重启时用，别默认重启',
-        '5. 没有合适的配置 → 用 `/run-service-manager` 建，不要手写 `nohup` / 启动脚本',
+        '4. 显式重启（会杀旧实例）→ 只在用户要求或改完代码需要重启时用',
+        '5. 没有合适的配置 → 用 `/run-service-manager` 建',
         '',
         withRequest(
             request.trim(),
@@ -62,14 +62,14 @@ export function runJobPrompt(request) {
     return [
         '【运行 job】跑一次就退出：构建 / 测试 / 迁移这一类别。',
         '',
-        `1. 配置名不确定 → 先调 ${list}({ kind: "job" })；要看全貌用 ${inspect}。不要猜名字。`,
+        `1. 配置名不确定 → 先调 ${list}({ kind: "job" })；要看全貌用 ${inspect}。配置名从列表里选。`,
         `2. 运行 → ${run}({ runConfig })`,
         '   · 最多等 15s：退出就返回 `exitCode` 与输出',
         '   · 还在跑 → `RUNNING` + `runID`：**立刻再调同一个工具并传 `runID`**（插件按 500ms → 1s → 2s → 4s → 8s 退避），',
-        '     不要 sleep、不要重跑；结果已返回后再传同一个 runID 会被拒绝',
+        '     继续用同一个 runID 续等；结果已返回后再传同一个 runID 会被拒绝',
         `3. 状态 / 停止 → ${status}、${running}；停止用 ${stop}`,
         '4. 已在跑默认返回 `ALREADY_RUNNING`（不杀正在跑的构建）；确实要替换用 `force: true`',
-        '5. 没有合适的配置 → 用 `/run-job-manager` 建，不要手写命令行代替配置',
+        '5. 没有合适的配置 → 用 `/run-job-manager` 建',
         '',
         withRequest(
             request.trim(),
