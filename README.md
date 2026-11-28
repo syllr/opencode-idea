@@ -162,7 +162,7 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 
 - `tools.ide.run_service` 已在跑 → `ALREADY_RUNNING`（不杀进程）；`force: true` 才停旧起新
 - `tools.ide.run_job` / `run_docker` 第一次最多等 15s：没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
-  拿到 `runID` **立刻再调同一个工具**并传回去，插件按 2s → 4s → 8s 退避；不要 sleep、不要重跑
+  拿到 `runID` **立刻再调同一个工具**并传回去，插件按 500ms → 1s → 2s 退避；不要 sleep、不要重跑
 - `tools.ide.run_docker` 在跑 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署没有 force，不能取消**
 - 部署会改动目标机器，**必须用户授权才触发**
 

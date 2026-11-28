@@ -28,7 +28,7 @@ export const SERVER_CACHE_TTL_MS = 60000;
 export const FIRST_WAIT_MS = 15000;
 
 /** 续查时的服务端退避：第 1 次 2s、第 2 次 4s、之后每次 8s。 */
-export const RUN_BACKOFF_MS = [2000, 4000, 8000];
+export const RUN_BACKOFF_MS = [500, 1000, 2000];
 
 /** 已结束的 run 保留多久（供迟到的续查取结果）。 */
 export const RUN_KEEP_MS = 5 * 60 * 1000;
@@ -270,7 +270,7 @@ export function remoteShellTool(toolset) {
             '- 每条命令是一条独立 SSH 连接：cd / export 不会跨命令保留，需要目录就传 workingDirectory。\n' +
             '- 命令在 15s 内没结束时返回文本里的 `runID`（且没有 `exitCode`）：命令仍在远端运行，**不会因为这次超时被杀**。\n' +
             '- 接着看后续输出就**直接再调 remote_shell 并传 `runID`**。**不要 sleep、不要等待、不要重跑原命令** —— ' +
-            '服务端自己按 2s → 4s → 8s 退避等待，命令一结束就立刻返回。\n' +
+            '服务端自己按 500ms → 1s → 2s 退避等待，命令一结束就立刻返回。\n' +
             '- 返回里出现 `exitCode` = 命令**已经结束**，结果已经给全了：**不要再用这个 runID 调用**。\n' +
             '- 等待只有三种正确形态：有返回值就等它返回；有状态就在同一条命令里轮询终态（sleep 0.5 只放在循环里）；有事件就监听事件，超时只作为失败上界。**不要单独发 sleep N 当等待**：同步接口不要 & 到后台，容器/服务状态用条件轮询。\n' +
             '- 常驻型命令别直接调（docker run 不带 -d、compose up、tail -f、watch、前台 server）：' +
@@ -355,7 +355,7 @@ export function remoteShellTool(toolset) {
 }
 
 /**
- * 带 `runID` 的续查：服务端按 2s → 4s → 8s 退避等待，结束时立刻返回。
+ * 带 `runID` 的续查：服务端按 500ms → 1s → 2s 退避等待，结束时立刻返回。
  *
  * @param {ReturnType<typeof createRemoteToolset>} toolset
  * @param {string} runID
