@@ -101,6 +101,19 @@ compose 源上的服务子集有两种写法：
    再发应用；`build: false` 会复用旧 platform 镜像，迁移会跑旧代码；
 3. 镜像已经构建过、只想重启 → `build: false`。
 
+全量发布的成本：不传 `services` 时会对所有服务执行 build/up（`pull_policy: build` 的服务全部重建），
+耗时通常是定向发布的几倍；只改部分组件时务必传 `services`。
+
+失败提示里出现 `allocating new name: Conflict` / `Conflict. The container name` 时，
+是上次 recreate 中断留下的临时容器（`<12位hash>_<容器名>`）：
+
+```bash
+docker ps -a --format '{{.Names}}' | grep -E '^[0-9a-f]{12}_'
+docker rm -f <上面列出的名字>
+```
+
+不清理的话，下一次 `up` 仍会抢不到容器名。
+
 ## Docker-over-SSH：并行构建会把连接打断
 
 这是 Docker 部署最常见的“不是配置错”的失败。先认它，别去改 compose 文件。
