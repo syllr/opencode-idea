@@ -5,6 +5,23 @@
 
 > **它会改动目标机器。** 只想传文件时用 `tools.ide.upload_deployment` / `download_deployment`。
 
+## 发布代码：一条 `run_docker({ build: true })`
+
+镜像是在部署机上从本项目的 compose 构建上下文构建的（服务有 `build:` 段）时，发布代码就是这一条：
+
+```text
+tools.ide.run_docker({ runConfig, services: ["agent-server"], build: true })
+```
+
+- `build: true`：IDE 同步 compose 的构建上下文（按 `.dockerignore` 裁剪）→ Compose 构建有 `build:` 段的
+  服务 → `up` 重建容器；
+- `build` 默认 **false** = `--no-build`，只重启已有镜像，源码不会被同步 / 构建；
+- 日志里出现 `up --no-build` 只说明**这次**没构建，不代表 docker-deploy 不能构建；
+- **不要**用 `upload_deployment` + 远端 `docker compose build` + `run_docker` 拼一条路：
+  源码同步与构建由 docker-deploy 自己完成；upload 只用于「只同步文件、不部署」的场景。
+
+只有镜像已经构建好、这次只想重启时才用 `build: false`。
+
 ## 粒度
 
 一条配置 = `(Docker server, 源, 可选的服务子集)`：
@@ -85,8 +102,9 @@ compose 源上的服务子集有两种写法：
 
 ## `build`：构建开关
 
-`run_docker` 的 `build` 默认 **false**：按 `--no-build` 执行，只用已有镜像。只有显式 `build: true` 才构建，
-而且只构建 compose 里**有 `build:` 段**的服务；没有 `build:` 的服务始终使用 `image:`。
+`run_docker` 的 `build` 默认 **false**：按 `--no-build` 执行，只用已有镜像。发布代码时显式传
+`build: true`；只构建 compose 里**有 `build:` 段**的服务，没有 `build:` 的服务始终使用 `image:`。
+日志里出现 `up --no-build` 只说明这次调用没构建，不表示 docker-deploy 不能构建。
 
 - 显式传了 `services` 且 `build: true` 时，每个服务都必须在 compose（含 `include`）里有 `build:`，
   否则调用直接失败，不会触发部署；

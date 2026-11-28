@@ -83,6 +83,9 @@ host / port / username / password / 私钥文件都在 **IDE 的 SSH Configurati
 
 ## 注意
 
+- **部署代码不要用上传**：`upload_deployment` 只同步文件，不构建、不启动容器；镜像从 compose
+  构建上下文构建时，用 `run_docker({ runConfig, services, build: true })`，源码同步与构建由
+  docker-deploy 自己完成
 - 上传 / 下载是同步调用：返回时 IDE 任务已经结束，按 `state` 判断（`DONE` / `FAILED` / `CANCELLED`）；
   `FAILED` 时 `failed` 是失败文件数，关键产物再用 `remote_shell` 校验大小 / md5
 - 同一 deployment 单飞：已有传输在跑时默认先等它传完，再传本次的，不会叠第二条；

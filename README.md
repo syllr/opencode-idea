@@ -150,6 +150,8 @@ server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 
 - 同一 deployment 已有传输在跑时，默认先等它传完，再传本次的；想立刻用新内容替换就传 `force: true`（先取消旧的、等它停下再起新的）
 - `hosts.json` 的 `exclude` 只按**字面路径**匹配、不递归：每个嵌套的 `node_modules` 都要单独一条；
   用 `skills/remote-file-manager/assets/scan-excludes.mjs` 扫出来再写，改 `localPath` 后必须重新扫
+- **部署代码不要用上传**：`upload_deployment` 只负责同步文件；镜像从 compose 构建上下文构建时，
+  用 `run_docker({ runConfig, services, build: true })`，源码同步与构建由 docker-deploy 完成
 
 ## Run Configuration / Docker 部署
 

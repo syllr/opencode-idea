@@ -19,7 +19,12 @@
   `tools.ide.run_docker` 返回 `ALREADY_DEPLOYING` + 该部署的 `runID`。**Docker 部署没有 force，不能取消。**
 - **Docker 部署的粒度**：`tools.ide.run_docker(runConfig, services?)` 的 `services` 只作用于**本次调用的副本**
   （`["web","sleeper"]` 只部署这两个服务；`[]` = 全部；不传 = 用配置自己的选择），不会新建或持久化配置。
-- **只同步文件 → `tools.ide.upload_deployment` / `download_deployment`。** 部署会启动 / 重建容器，同步不是部署。
+- **代码发布 → `tools.ide.run_docker({ runConfig, services?, build: true })`**：docker-deploy 自己按
+  compose 的 `build:` 段同步构建上下文（按 `.dockerignore` 裁剪）、构建镜像并 `up`。`build` 默认 false
+  只是 `--no-build`、复用现有镜像；日志里的 `up --no-build` **不代表** docker-deploy 不能构建。
+  **不要**用 `upload_deployment` + 远端 `docker compose build` 代替部署。
+- **只同步文件（不部署）→ `tools.ide.upload_deployment` / `download_deployment`。** 部署会同步构建上下文、
+  构建并重建容器，同步文件不是部署。
 - **增删改 run configuration** 走 `run-config-manager` skill：直接读写项目 `.run/*.run.xml`，
   写完 `inspect` 检查、再真跑。三种形态各有管理命令：`/run-service-manager`、`/run-job-manager`、
   `/run-docker-manager`。
