@@ -30,7 +30,7 @@ vi.mock('../src/ide-launcher.js', async (importOriginal) => {
   };
 });
 
-import plugin, { ideFeedback, ideServersFromResult, projectEnvFromResult, sameProjectPath } from '../src/plugin.js';
+import plugin, { ideFeedback, ideServersFromResult, needsCommandPathPrelude, projectEnvFromResult, sameProjectPath } from '../src/plugin.js';
 import { IDE_PORTS, MARK_VERSION } from '../src/ide-projects.js';
 import { startFakeIde } from './helpers/fake-ide.js';
 
@@ -732,6 +732,14 @@ describe('plugin setup', () => {
     expect(other.input).toEqual({ filePath: '/a' });
 
     await cleanup();
+  });
+
+  it('只在 POSIX 平台上给命令文本前置 PATH', () => {
+    // Windows 上这段 `export PATH='a';'b':"$PATH"` 是 bash 语法，pwsh / cmd 解析即失败；
+    // PATH 已由 shell 的 create.before 注入 spawn env，不需要命令级前缀。
+    expect(needsCommandPathPrelude('darwin')).toBe(true);
+    expect(needsCommandPathPrelude('linux')).toBe(true);
+    expect(needsCommandPathPrelude('win32')).toBe(false);
   });
 
   it('does not claim connected when the project environment cannot be read', async () => {

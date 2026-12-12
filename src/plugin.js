@@ -187,6 +187,24 @@ const PROJECT_ENV_TTL_MS = 60000;
 const PATH_DELIMITER = process.platform === 'win32' ? ';' : ':';
 
 /**
+ * 是否在命令文本最前面再前置一次 PATH。
+ *
+ * 这段前置存在的唯一理由：Linux/macOS 上 `~/.zshenv` 里的 `brew shellenv`、
+ * `export PATH="...:$PATH"` 会在 spawn 之后把 PATH 再排一遍，把注入的 SDK 挤到后面。
+ * Windows 上 PATH 已由 `create.before` 写进 spawn env，且 PowerShell 以
+ * `-NoProfile -Command` 启动、不读启动脚本，不存在这个重排问题；而生成的
+ * `export PATH='a';'b':"$PATH"` 是 bash 语法，pwsh 解析阶段就 ParserError
+ * （整条命令一个字都执行不到）。Git Bash 也不该走：PATH_DELIMITER 是 `;`、
+ * 路径是 `C:\...`，与 bash 的 `:` 语义并不兼容。
+ *
+ * @param {string} [platform] 默认取当前平台；参数化只是为了可测。
+ * @returns {boolean}
+ */
+export function needsCommandPathPrelude(platform = process.platform) {
+    return platform !== 'win32';
+}
+
+/**
  * Parse a `get_project_context` result into `{ PATH, variables }`.
  *
  * `structuredContent` is preferred (registered with the tool's output schema);
@@ -2619,8 +2637,10 @@ export default {
                     raiseMinimumArguments(event.tool, event.input, prefixes());
                     // `create.before` 只改进程创建前的 env；shell 启动脚本（~/.zshenv 里的 brew shellenv、
                     // `export PATH="...:$PATH"`）会在那之后把 PATH 再排一遍，把注入的 SDK 挤到后面。
-                    // 这里在命令文本最前面再前置一次，优先级才是真的。
+                    // 这里在命令文本最前面再前置一次，优先级才是真的。Windows 上不拼 —— 原因见
+                    // `needsCommandPathPrelude` 的注释。
                     if (event.tool !== 'shell' && event.tool !== 'bash') return;
+                    if (!needsCommandPathPrelude()) return;
                     const input = event.input;
                     if (!input || typeof input.command !== 'string' || input.command === '') return;
                     if (!projectEnv || Date.now() - projectEnvAt > PROJECT_ENV_TTL_MS) {
