@@ -32,7 +32,7 @@ export function remoteShellPrompt(request) {
         '2. 跑命令 → remote_shell(server, command)，需要目录就传 workingDirectory',
         '   · 每条命令是独立 SSH 连接：cd / export 不跨命令保留',
         '   · 返回里带了 runID（且没有 exitCode）说明命令还在远端跑：**不要 sleep、不要等**，',
-        '     直接再调 remote_shell 并传 runID；服务端按 500ms → 1s → 2s 退避等待，命令一结束立刻返回。',
+        '     直接再调 remote_shell 并传 runID；服务端按 500ms → 1s → 2s → 4s 退避等待，命令一结束立刻返回。',
         '   · 返回里出现 exitCode = 命令**已经结束**，结果给全了：**不要再用这个 runID 调用**。',
         '     不要重跑同一条命令，进程不会因为这次超时被杀',
         '   · **不要用固定 sleep 当等待**：同步接口直接执行，不要 & 到后台；等状态就把条件判断和',

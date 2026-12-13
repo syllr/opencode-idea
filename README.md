@@ -138,7 +138,7 @@ server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 
 | 工具 | 作用 |
 | --- | --- |
 | `remote_list_servers` | 服务器 + deployment；带 `[IDE]` / `[项目]` / `[全局]` 来源、`⚠`、推送状态 |
-| `remote_shell` | 在远端执行一条命令；15 秒内没结束返回 `runID`，续查按 500ms → 1s → 2s 退避 |
+| `remote_shell` | 在远端执行一条命令；15 秒内没结束返回 `runID`，续查按 500ms → 1s → 2s → 4s 退避 |
 | `tools.ide.upload_deployment` | 本地目录 → 远端目录；同步等到传完，同一 deployment 单飞，`force: true` 取消旧的并替换 |
 | `tools.ide.download_deployment` | 远端目录 → 本地目录；同样同步等待、单飞、支持 `force` |
 
