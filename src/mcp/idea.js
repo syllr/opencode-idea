@@ -460,7 +460,7 @@ function initializePayload() {
     params: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'opencode-idea', version: '0.1.20' },
+      clientInfo: { name: 'opencode-idea', version: '0.1.21' },
     },
   };
 }
