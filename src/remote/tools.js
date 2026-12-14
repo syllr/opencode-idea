@@ -32,6 +32,9 @@ export const SERVER_CACHE_TTL_MS = 60000;
  */
 export const RUN_WAIT_MS = 60000;
 
+/** `remote_shell` 只接受这几个参数；`execute` 用它挡掉模型自己发明的键。 */
+const SHELL_ARG_NAMES = ['server', 'command', 'workingDirectory', 'runID'];
+
 /** 已结束的 run 保留多久（供迟到的续查取结果）。 */
 export const RUN_KEEP_MS = 5 * 60 * 1000;
 
@@ -279,6 +282,8 @@ export function remoteShellTool(toolset) {
             '- 管道不会终止上游：<cmd> | head 只是截断输出，上游照样跑到自己退出。\n' +
             '- 多条命令别写成 `a && b && nohup c &` —— & 会作用到整条链，cd / 准备步骤一起被扔进后台，' +
             '后面的命令就和它抢时序；要后台就单独一条，其它用 ; 分隔。\n' +
+            '- 参数只有 `server` / `command` / `workingDirectory` / `runID` 四个，没有第五个；' +
+            '等待窗口固定 60s，不能通过参数改，命令再长也是「拿 runID 再调一次」。\n' +
             '- 启动 / 停止远端进程或部署不归这里管，用 IDE 的 run configuration 工具。\n' +
             '不传 server 时返回当前可用的机器列表；传错服务器名时也会返回全部可用服务器，按列表重新调用即可。',
         input: {
@@ -302,56 +307,86 @@ export function remoteShellTool(toolset) {
             additionalProperties: false,
         },
         execute: async (args) => {
-            const requestedServer = typeof args?.server === 'string' ? args.server.trim() : '';
-            const runID = typeof args?.runID === 'string' ? args.runID.trim() : '';
-            if (runID) return {content: await continueRunText(toolset, runID, requestedServer)};
-
-            const server = requestedServer;
-            const command = typeof args?.command === 'string' ? args.command : '';
-            // 没给机器就当在问“有哪些机器可用”：直接给清单，别让它猜。
-            if (!server) return {content: await serverListText(toolset)};
-            if (!command.trim()) return {content: 'command 不能为空。'};
-            const commandBytes = Buffer.byteLength(command, 'utf8');
-            if (commandBytes > MAX_COMMAND_BYTES) {
-                return {
-                    content:
-                        `命令太长（${commandBytes} 字节，上限 ${MAX_COMMAND_BYTES} 字节）：` +
-                        'base64 包装会超过远端 argv / SSH exec 的限制。请把脚本写到远端文件，再执行那个文件。',
-                };
-            }
-            const workingDirectory = typeof args?.workingDirectory === 'string' ? args.workingDirectory : undefined;
-
-            const outcome = await toolset.startExec(server, command, workingDirectory);
-            switch (outcome.kind) {
-                case 'missing': {
-                    const ideError = toolset.ideError();
-                    const prefix = ideError
-                        ? `IDE 的 SSH 配置有问题，这次只用了项目 / 全局的配置：\n${ideError.message}\n\n`
-                        : '';
-                    return {content: prefix + serverNotFoundText(outcome.servers, server)};
-                }
-                case 'no-credentials':
-                    return {content: noCredentialsText(outcome.server)};
-                case 'failed':
-                    return {
-                        content:
-                            `[${outcome.server.name}] 执行失败\n` +
-                            describeSshError(outcome.error, outcome.server),
-                    };
-                default:
-                    break;
-            }
-
-            const ended = await outcome.run.wait(RUN_WAIT_MS);
-            const output = outcome.run.take();
-            if (ended) {
-                toolset.finishRun(outcome.runID);
-                return {content: finishedText(outcome.server, outcome.run.exitCode, output, outcome.retried === true)};
-            }
-            return {
-                content: runningText(outcome.server, outcome.runID, output, RUN_WAIT_MS, false),
-            };
+            const note = unknownArgsNote(args, SHELL_ARG_NAMES, `等待窗口固定 ${RUN_WAIT_MS / 1000}s，不能通过参数延长`);
+            const result = await shellCall(toolset, args);
+            return note ? {content: note + result.content} : result;
         },
+    };
+}
+
+/**
+ * 模型经常照着别的工具的习惯补一个 schema 里没有的参数（典型是内置 shell 的 `timeout`/
+ * `timeoutMs`）。客户端**不会**替我们校验 `additionalProperties: false` —— 实测这类参数会
+ * 原样进到 `execute` —— 所以只能在这里挡一次：忽略它，并在返回里点名，否则模型会以为自己
+ * 已经设了 300s 超时，而实际等的还是 `RUN_WAIT_MS`。
+ *
+ * @param {Record<string, unknown> | undefined} args
+ * @param {readonly string[]} allowed
+ * @param {string} tail 补充说明（例如「等待窗口固定 60s」）
+ * @returns {string} 要给模型看的提示行；没有未知参数时是空串
+ */
+function unknownArgsNote(args, allowed, tail) {
+    const unknown = Object.keys(args ?? {}).filter((key) => !allowed.includes(key));
+    if (unknown.length === 0) return '';
+    const names = unknown.map((key) => `\`${key}\``).join('、');
+    return `⚠ 参数 ${names} 不存在，已忽略：本工具只接受 ${allowed.join(' / ')}。${tail}。\n\n`;
+}
+
+/**
+ * `remote_shell` 的实际执行体（`execute` 只负责包一层未知参数检查）。
+ *
+ * @param {ReturnType<typeof createRemoteToolset>} toolset
+ * @param {Record<string, unknown> | undefined} args
+ */
+async function shellCall(toolset, args) {
+    const requestedServer = typeof args?.server === 'string' ? args.server.trim() : '';
+    const runID = typeof args?.runID === 'string' ? args.runID.trim() : '';
+    if (runID) return {content: await continueRunText(toolset, runID, requestedServer)};
+
+    const server = requestedServer;
+    const command = typeof args?.command === 'string' ? args.command : '';
+    // 没给机器就当在问“有哪些机器可用”：直接给清单，别让它猜。
+    if (!server) return {content: await serverListText(toolset)};
+    if (!command.trim()) return {content: 'command 不能为空。'};
+    const commandBytes = Buffer.byteLength(command, 'utf8');
+    if (commandBytes > MAX_COMMAND_BYTES) {
+        return {
+            content:
+                `命令太长（${commandBytes} 字节，上限 ${MAX_COMMAND_BYTES} 字节）：` +
+                'base64 包装会超过远端 argv / SSH exec 的限制。请把脚本写到远端文件，再执行那个文件。',
+        };
+    }
+    const workingDirectory = typeof args?.workingDirectory === 'string' ? args.workingDirectory : undefined;
+
+    const outcome = await toolset.startExec(server, command, workingDirectory);
+    switch (outcome.kind) {
+        case 'missing': {
+            const ideError = toolset.ideError();
+            const prefix = ideError
+                ? `IDE 的 SSH 配置有问题，这次只用了项目 / 全局的配置：\n${ideError.message}\n\n`
+                : '';
+            return {content: prefix + serverNotFoundText(outcome.servers, server)};
+        }
+        case 'no-credentials':
+            return {content: noCredentialsText(outcome.server)};
+        case 'failed':
+            return {
+                content:
+                    `[${outcome.server.name}] 执行失败\n` +
+                    describeSshError(outcome.error, outcome.server),
+            };
+        default:
+            break;
+    }
+
+    const ended = await outcome.run.wait(RUN_WAIT_MS);
+    const output = outcome.run.take();
+    if (ended) {
+        toolset.finishRun(outcome.runID);
+        return {content: finishedText(outcome.server, outcome.run.exitCode, output, outcome.retried === true)};
+    }
+    return {
+        content: runningText(outcome.server, outcome.runID, output, RUN_WAIT_MS, false),
     };
 }
 

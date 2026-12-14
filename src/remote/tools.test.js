@@ -145,6 +145,22 @@ describe('工具定义', () => {
         }
     });
 
+    it('模型自带的未知参数被点名，且不影响命令本身', async () => {
+        // 客户端不会替我们执行 additionalProperties:false（实测 timeoutMs 会原样进到 execute），
+        // 所以工具自己要挡一次：点名那个键，但照常执行。
+        const toolset = createRemoteToolset({
+            projectPath: workDir,
+            globalHostsPath: join(workDir, 'none.json'),
+            fetchIdeServers: async () => [ideServer('deploy1', {password: undefined})],
+        });
+        const exec = remoteShellTool(toolset);
+        const plain = (await exec.execute({server: 'deploy1', command: 'true'})).content;
+        const withExtra = (await exec.execute({server: 'deploy1', command: 'true', timeoutMs: 300000})).content;
+
+        expect(withExtra).toContain('timeoutMs');
+        expect(withExtra.endsWith(plain)).toBe(true);
+    });
+
     it('名字传错时返回全部候选，而不是一句"不存在"', async () => {
         const {root, globalPath} = projectWith({globalHosts: {5090: {host: 'h', username: 'u'}}});
         const toolset = createRemoteToolset({
