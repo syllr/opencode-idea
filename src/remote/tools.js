@@ -24,11 +24,13 @@ import {acquireConnection, createRemoteRun, describeSshError, withWorkingDirecto
 /** 服务器列表的缓存时长。命中就不打 IDE MCP；miss / 连接失败会强制刷新。 */
 export const SERVER_CACHE_TTL_MS = 60000;
 
-/** 第一次等命令结束的时间：超过就转成“后台运行 + runID”。有续等兜底，不必等太久。 */
-export const FIRST_WAIT_MS = 15000;
-
-/** 续查时的服务端退避：500ms → 1s → 2s → 4s → 8s，之后固定 8s。与 IDE 侧 job/docker 的退避保持同一序列。 */
-export const RUN_BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
+/**
+ * 一次 `remote_shell` 调用的等待窗口：首次调用和续查用同一个值。
+ *
+ * 窗口内是**早醒**的（SSH stream 结束就唤醒所有 waiter），命令跑完就立刻返回，不会傻等满窗口。
+ * 所以续查不做阶梯退避 —— 窗口大小不影响短命令的返回时间，阶梯只会多几次模型往返。
+ */
+export const RUN_WAIT_MS = 60000;
 
 /** 已结束的 run 保留多久（供迟到的续查取结果）。 */
 export const RUN_KEEP_MS = 5 * 60 * 1000;
@@ -142,12 +144,12 @@ export function createRemoteToolset({
     };
 
     /**
-     * 进行中的远程执行：`runID → { server, run, polls }`。
+     * 进行中的远程执行：`runID → { server, run }`。
      *
      * 命令超时后不杀进程，连接也保持打开 —— 下一次带 `runID` 的调用直接挂在同一个 run 上等，
      * 而不是重跑。只保留最近若干条，避免长会话里无限堆积。
      */
-    /** @type {Map<string, { server: import('./hosts.js').RemoteServer, run: ReturnType<typeof createRemoteRun>, polls: number, doneAt: number | null, reported: boolean }>} */
+    /** @type {Map<string, { server: import('./hosts.js').RemoteServer, run: ReturnType<typeof createRemoteRun>, doneAt: number | null, reported: boolean }>} */
     const runs = new Map();
 
     const pruneRuns = () => {
@@ -194,15 +196,15 @@ export function createRemoteToolset({
         });
         if (outcome.kind !== 'ok') return outcome;
         const runID = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-        runs.set(runID, {server: outcome.server, run: outcome.value, polls: 0, doneAt: null, reported: false});
+        runs.set(runID, {server: outcome.server, run: outcome.value, doneAt: null, reported: false});
         pruneRuns();
         return {kind: 'ok', server: outcome.server, runID, run: outcome.value, retried: outcome.retried};
     };
 
     /**
-     * 挂到一个已有的 run 上，等它结束或等满这一轮的退避时间。
+     * 挂到一个已有的 run 上，等它结束或等满这个窗口。
      *
-     * 退避是**服务端**的事：500ms → 1s → 2s → 4s → 8s，之后固定 8s。模型只需要“马上再调一次”，
+     * 等待是**服务端**的事：等一个 60s 窗口，命令结束就早醒。模型只需要“马上再调一次”，
      * 不需要自己 sleep，也不需要传等待时长。
      *
      * @param {string} runID
@@ -213,8 +215,7 @@ export function createRemoteToolset({
         // 结束结果已经交给模型了：再传同一个 runID 只可能是模型没意识到它已经结束，
         // 必须明确拒绝，而不是把 exitCode 再回一遍 —— 否则它会一直轮询下去。
         if (entry.reported) return {kind: 'finished', entry};
-        const waitedMs = RUN_BACKOFF_MS[Math.min(entry.polls, RUN_BACKOFF_MS.length - 1)];
-        entry.polls += 1;
+        const waitedMs = RUN_WAIT_MS;
         const ended = await entry.run.wait(waitedMs);
         if (ended) entry.reported = true;
         pruneRuns();
@@ -268,9 +269,9 @@ export function remoteShellTool(toolset) {
             '在远程服务器上执行一条命令，返回输出与退出码。' +
             '用户说“去某台机器上执行 / 看日志”、或提到部署机 / 开发机 / 测试机时用它 —— 不要自己拼 ssh / scp。\n' +
             '- 每条命令是一条独立 SSH 连接：cd / export 不会跨命令保留，需要目录就传 workingDirectory。\n' +
-            '- 命令在 15s 内没结束时返回文本里的 `runID`（且没有 `exitCode`）：命令仍在远端运行，**不会因为这次超时被杀**。\n' +
+            '- 命令在 60s 内没结束时返回文本里的 `runID`（且没有 `exitCode`）：命令仍在远端运行，**不会因为这次超时被杀**。\n' +
             '- 接着看后续输出就**直接再调 remote_shell 并传 `runID`**。**不要 sleep、不要等待、不要重跑原命令** —— ' +
-            '服务端自己按 500ms → 1s → 2s → 4s → 8s 退避等待，命令一结束就立刻返回。\n' +
+            '每次调用最多等 60s，命令一结束就立刻返回。\n' +
             '- 返回里出现 `exitCode` = 命令**已经结束**，结果已经给全了：**不要再用这个 runID 调用**。\n' +
             '- 等待只有三种正确形态：有返回值就等它返回；有状态就在同一条命令里轮询终态（sleep 0.5 只放在循环里）；有事件就监听事件，超时只作为失败上界。**不要单独发 sleep N 当等待**：同步接口不要 & 到后台，容器/服务状态用条件轮询。\n' +
             '- 常驻型命令别直接调（docker run 不带 -d、compose up、tail -f、watch、前台 server）：' +
@@ -341,21 +342,21 @@ export function remoteShellTool(toolset) {
                     break;
             }
 
-            const ended = await outcome.run.wait(FIRST_WAIT_MS);
+            const ended = await outcome.run.wait(RUN_WAIT_MS);
             const output = outcome.run.take();
             if (ended) {
                 toolset.finishRun(outcome.runID);
                 return {content: finishedText(outcome.server, outcome.run.exitCode, output, outcome.retried === true)};
             }
             return {
-                content: runningText(outcome.server, outcome.runID, output, FIRST_WAIT_MS, false),
+                content: runningText(outcome.server, outcome.runID, output, RUN_WAIT_MS, false),
             };
         },
     };
 }
 
 /**
- * 带 `runID` 的续查：服务端按 500ms → 1s → 2s → 4s → 8s 退避等待，结束时立刻返回。
+ * 带 `runID` 的续查：服务端等一个 60s 窗口，命令一结束就立刻返回。
  *
  * @param {ReturnType<typeof createRemoteToolset>} toolset
  * @param {string} runID
@@ -431,7 +432,7 @@ function runningText(server, runID, output, waitedMs, continued) {
     const lines = [head];
     if (!continued) {
         lines.push(
-            `接着看就再调 remote_shell 并传 runID="${runID}"；不要 sleep、不要等待、不要重跑原命令 —— 服务端会自己退避等待。` +
+            `接着看就再调 remote_shell 并传 runID="${runID}"；不要 sleep、不要等待、不要重跑原命令 —— 服务端会自己等，命令一结束就立刻返回。` +
                 '返回里出现 `exitCode` 就说明结束了，不要再用这个 runID。',
         );
     }
