@@ -27,8 +27,8 @@ export const SERVER_CACHE_TTL_MS = 60000;
 /** 第一次等命令结束的时间：超过就转成“后台运行 + runID”。有续等兜底，不必等太久。 */
 export const FIRST_WAIT_MS = 15000;
 
-/** 续查时的服务端退避：500ms → 1s → 2s → 4s，之后固定 4s。 */
-export const RUN_BACKOFF_MS = [500, 1000, 2000, 4000];
+/** 续查时的服务端退避：500ms → 1s → 2s → 4s → 8s，之后固定 8s。与 IDE 侧 job/docker 的退避保持同一序列。 */
+export const RUN_BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
 
 /** 已结束的 run 保留多久（供迟到的续查取结果）。 */
 export const RUN_KEEP_MS = 5 * 60 * 1000;
@@ -202,7 +202,7 @@ export function createRemoteToolset({
     /**
      * 挂到一个已有的 run 上，等它结束或等满这一轮的退避时间。
      *
-     * 退避是**服务端**的事：500ms → 1s → 2s → 4s，之后固定 4s。模型只需要“马上再调一次”，
+     * 退避是**服务端**的事：500ms → 1s → 2s → 4s → 8s，之后固定 8s。模型只需要“马上再调一次”，
      * 不需要自己 sleep，也不需要传等待时长。
      *
      * @param {string} runID
@@ -270,7 +270,7 @@ export function remoteShellTool(toolset) {
             '- 每条命令是一条独立 SSH 连接：cd / export 不会跨命令保留，需要目录就传 workingDirectory。\n' +
             '- 命令在 15s 内没结束时返回文本里的 `runID`（且没有 `exitCode`）：命令仍在远端运行，**不会因为这次超时被杀**。\n' +
             '- 接着看后续输出就**直接再调 remote_shell 并传 `runID`**。**不要 sleep、不要等待、不要重跑原命令** —— ' +
-            '服务端自己按 500ms → 1s → 2s → 4s 退避等待，命令一结束就立刻返回。\n' +
+            '服务端自己按 500ms → 1s → 2s → 4s → 8s 退避等待，命令一结束就立刻返回。\n' +
             '- 返回里出现 `exitCode` = 命令**已经结束**，结果已经给全了：**不要再用这个 runID 调用**。\n' +
             '- 等待只有三种正确形态：有返回值就等它返回；有状态就在同一条命令里轮询终态（sleep 0.5 只放在循环里）；有事件就监听事件，超时只作为失败上界。**不要单独发 sleep N 当等待**：同步接口不要 & 到后台，容器/服务状态用条件轮询。\n' +
             '- 常驻型命令别直接调（docker run 不带 -d、compose up、tail -f、watch、前台 server）：' +
@@ -348,14 +348,14 @@ export function remoteShellTool(toolset) {
                 return {content: finishedText(outcome.server, outcome.run.exitCode, output, outcome.retried === true)};
             }
             return {
-                content: runningText(outcome.server, outcome.runID, output, FIRST_WAIT_MS),
+                content: runningText(outcome.server, outcome.runID, output, FIRST_WAIT_MS, false),
             };
         },
     };
 }
 
 /**
- * 带 `runID` 的续查：服务端按 500ms → 1s → 2s → 4s 退避等待，结束时立刻返回。
+ * 带 `runID` 的续查：服务端按 500ms → 1s → 2s → 4s → 8s 退避等待，结束时立刻返回。
  *
  * @param {ReturnType<typeof createRemoteToolset>} toolset
  * @param {string} runID
@@ -385,7 +385,7 @@ async function continueRunText(toolset, runID, requestedServer = '') {
     }
     const output = entry.run.take();
     if (ended) return finishedText(entry.server, entry.run.exitCode, output, false, true);
-    return runningText(entry.server, runID, output, waitedMs);
+    return runningText(entry.server, runID, output, waitedMs, true);
 }
 
 /**
@@ -411,19 +411,30 @@ function finishedText(server, exitCode, output, retried = false, continued = fal
 /**
  * 命令还在跑时的文本。
  *
+ * 首次超时（`continued = false`）要把“进程没被杀 + 怎么续看”讲清楚；续看时模型已经见过一遍，
+ * 而且这些话在工具描述里也有，所以只回结果数据（等待时长 + runID + 新增输出），省掉重复的流程约束。
+ *
  * @param {import('./hosts.js').RemoteServer} server
  * @param {string} runID
  * @param {string} output
  * @param {number} waitedMs
+ * @param {boolean} continued 是不是用 runID 续查（而不是第一次调用超时）
  */
-function runningText(server, runID, output, waitedMs) {
+function runningText(server, runID, output, waitedMs, continued) {
     const {text, truncated, summary} = truncateOutput(output);
-    const lines = [
-        `[${server.name}] 命令仍在运行（本轮等了 ${Math.round(waitedMs / 1000)}s），进程没有被杀。` +
-            (truncated ? `；⚠ 输出已截断（${summary}）` : ''),
-        `接着看就再调 remote_shell 并传 runID="${runID}"；不要 sleep、不要等待、不要重跑原命令 —— 服务端会自己退避等待。` +
-            '返回里出现 `exitCode` 就说明结束了，不要再用这个 runID。',
-    ];
+    const truncation = truncated ? `；⚠ 输出已截断（${summary}）` : '';
+    const waited = `（本轮等了 ${Math.round(waitedMs / 1000)}s）`;
+    // 续看时 runID 必须回显：模型下一轮要原样传回来，不回显就得靠记忆复述 ID。
+    const head = continued
+        ? `[${server.name}] 仍在运行${waited}runID="${runID}"${truncation}`
+        : `[${server.name}] 命令仍在运行${waited}，进程没有被杀。${truncation}`;
+    const lines = [head];
+    if (!continued) {
+        lines.push(
+            `接着看就再调 remote_shell 并传 runID="${runID}"；不要 sleep、不要等待、不要重跑原命令 —— 服务端会自己退避等待。` +
+                '返回里出现 `exitCode` 就说明结束了，不要再用这个 runID。',
+        );
+    }
     lines.push('', text.trimEnd() || '（这段时间没有新输出）');
     return lines.join('\n');
 }
