@@ -545,7 +545,7 @@ export function remoteListServersTool(toolset) {
             '来源有三层，优先级从高到低：IDE 的 SSH 配置 → 项目 hosts.json → 全局 hosts.json；' +
             '同名机器以优先级高者为准（IDE > 项目 > 全局），deployment 也按名字合并。' +
             '每台机器带 [IDE] / [项目] / [全局] 标记：带 deployment 的机器可以直接用 `tools.ide.upload_deployment` /' +
-            '`download_deployment` 同步（映射由 IDE 执行），只有 SSH 配置的机器只能执行命令（remote_shell）。' +
+            '`tools.ide.download_deployment` 同步（映射由 IDE 执行），只有 SSH 配置的机器只能执行命令（remote_shell）。' +
             '不确定机器名或 deployment 名时先调它；remote_shell 不传 server 时也会返回同一份清单。',
         input: {type: 'object', properties: {}, required: [], additionalProperties: false},
         execute: async () => ({content: await serverListText(toolset)}),

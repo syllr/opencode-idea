@@ -46,7 +46,8 @@
 // ## 一个会话,一个项目,一套前缀
 //
 // 一个 OpenCode 会话只对应一个 JetBrains 项目（workspace root），MCP server 固定叫
-// `ide`。模板是静态 Markdown，工具名直接写 `ide_xxx`。
+// `ide`，插件给它开了 `codemode` —— 模型只在 Code Mode 里以 `tools.ide.<tool>` 看到它。
+// 模板是静态 Markdown，工具名按这个形状写。
 //
 // 两个文件，各自就是一段完整的提示词：
 //   * `tool-guidance.template.md` —— 原生工具与远端工具，**始终注入**；
@@ -90,7 +91,7 @@ export function appendGuidance(system, ideConnected) {
 
 export const MCP_RECOVERY_GUIDANCE = [
   '### IDE MCP failure recovery',
-  'If an IDE MCP tool (the `<prefix>_*` ones) is missing, MCP is disconnected, the connection is refused, or a tool times out: stop retrying immediately; do not run extra probes or wait in tool calls. Tell the user that IDE MCP is unavailable and ask them to run /open-in-ide to reconnect.',
+  'If an IDE MCP tool (the `tools.ide.*` ones in Code Mode) is missing, MCP is disconnected, the connection is refused, or a tool times out: stop retrying immediately; do not run extra probes or wait in tool calls. Tell the user that IDE MCP is unavailable and ask them to run /open-in-ide to reconnect.',
 ].join('\n');
 
 /**
@@ -113,7 +114,7 @@ export const MCP_RECOVERY_GUIDANCE_MARKED = [
  */
 export const MCP_RECOVERY_GUIDANCE_RECONNECTING = [
   '### IDE MCP failure recovery',
-  'No IDE MCP tool (the `<prefix>_*` ones) is in this request: the IDE connection dropped and the plugin is reconnecting in the background. Do NOT call any of them now — it will fail with `No tool named "..." is currently available` — and do not go looking for them through Code Mode either: they are only ever listed as native tools, so a search finds nothing. Do not fall back to shell/read/write for in-project work. Continue with what you can, or tell the user the IDE is reconnecting; if the tools are still missing on a later message, ask the user to run /open-in-ide.',
+  'No IDE MCP tool (`tools.ide.*` in Code Mode) is in this request: the IDE connection dropped and the plugin is reconnecting in the background. Do NOT call any of them now — the call will fail with `No tool named "..." is currently available`. Do not fall back to shell/read/write for in-project work. Continue with what you can, or tell the user the IDE is reconnecting; if the tools are still missing on a later message, ask the user to run /open-in-ide.',
 ].join('\n');
 
 /**
@@ -124,7 +125,7 @@ export const MCP_RECOVERY_GUIDANCE_RECONNECTING = [
  */
 export const MCP_RECOVERY_GUIDANCE_GAVE_UP = [
   '### IDE MCP failure recovery',
-  'The IDE MCP is disconnected and the plugin stopped reconnecting on its own after repeated failures. No IDE MCP tool (the `<prefix>_*` ones) is available. Do NOT call them, and do not look for them through Code Mode. Continue the work with the native tools, and tell the user once, briefly, that the IDE MCP is disconnected and that running /open-in-ide will reconnect it.',
+  'The IDE MCP is disconnected and the plugin stopped reconnecting on its own after repeated failures. No IDE MCP tool (`tools.ide.*` in Code Mode) is available. Do NOT call them. Continue the work with the native tools, and tell the user once, briefly, that the IDE MCP is disconnected and that running /open-in-ide will reconnect it.',
 ].join('\n');
 
 /**

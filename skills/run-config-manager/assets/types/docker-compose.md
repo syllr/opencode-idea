@@ -20,7 +20,7 @@ tools.ide.run_docker({ runConfig, services: ["agent-server"], build: true })
 - **构建范围 = 本次选中的服务 + 它们的 `depends_on` 依赖**。传 `services: ["agent-server"]` 时，
   如果 `agent-server` 依赖 `platform`，`platform` 也会被构建 / 重建；无关的 build 服务不会构建
   （已用 `a` / `b` / `c(depends_on a)` 探针实测：只选 `a` 时 b、c 不动，只选 `c` 时 a、c 重建）；
-- 源码同步与构建由 docker-deploy 完成；`upload_deployment` 只用于「只同步文件、不部署」的场景。
+- 源码同步与构建由 docker-deploy 完成；`tools.ide.upload_deployment` 只用于「只同步文件、不部署」的场景。
 
 只有镜像已经构建好、这次只想重启时才用 `build: false`。
 
@@ -97,9 +97,9 @@ compose 源上的服务子集有两种写法：
 - `tools.ide.run_docker({ runConfig })`：最多等 300s → `DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
 - 拿到 `runID` 就**立刻再调**并传回去（同样等 300s，结束即返回），继续用同一个 runID 续等；
 - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**docker-deploy 不能取消（没有 force；
-  `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）**；
+  `tools.ide.upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）**；
 - `tools.ide.docker_status(runConfig)` 看单条配置，`tools.ide.list_compose_projects` 看全部项目与服务状态；
-  部署成功时 `run_docker` 自己就带 `composeServices`（服务状态 + 容器原文状态），不用再上机器 `docker ps`；
+  部署成功时 `tools.ide.run_docker` 自己就带 `composeServices`（服务状态 + 容器原文状态），不用再上机器 `docker ps`；
 - 失败时返回里带 `Deployment output (tail)`（部署输出末尾），先读它定位。
 - 部署长时间停在 `DEPLOYING`、远端却没有容器：多半是 Docker-over-SSH 连接断了，让用户重启 IDE
   （或先在 Services 面板重连 Docker server）。
@@ -139,7 +139,7 @@ docker rm -f <上面列出的名字>
 
 **现象**
 
-- `run_docker` 失败时，返回的 `Deployment output (tail)` 末行附近是：
+- `tools.ide.run_docker` 失败时，返回的 `Deployment output (tail)` 末行附近是：
 
   ```text
   target <service>: failed to receive status: rpc error: code = Unavailable ... EOF

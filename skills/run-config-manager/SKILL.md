@@ -67,7 +67,7 @@ job / docker 是「先拿 runID 再续等」：每次最多等 300s，没结束�
    - 最多等 300s：`DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
    - 拿到 `runID` 就立刻再调并传回去（同样等 300s，结束即返回），继续用同一个 runID 续等；
    - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force；
-     `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）；
+     `tools.ide.upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）；
    - 失败先看返回里的 `Deployment output (tail)`。出现 `only one connection allowed` / `healthcheck failed`
      是 Docker-over-SSH 的并发构建限制，按模板对应一节减少并发，不要改 compose；
    - 部署会改动目标机器，**必须用户当场授权**才触发；没授权就停在 inspect 通过。

@@ -9,7 +9,7 @@ workflow 就是一个 skill：`SKILL.md` 里一串按顺序执行的步骤（几
 AI 加载后逐步执行，任一步失败即停。
 
 workflow 是**通用容器**：可以只是几条 shell，也可以在中间调用三种 run 工具
-（`tools.ide.run_service` / `run_job` / `run_docker`）、`remote_shell`，或别的 skill；
+（`tools.ide.run_service` / `tools.ide.run_job` / `tools.ide.run_docker`）、`remote_shell`，或别的 skill；
 部署、构建、迁移、批处理都可以写成 workflow。
 
 ## 判据
@@ -18,7 +18,7 @@ workflow 是**通用容器**：可以只是几条 shell，也可以在中间调�
 常驻应用（dev server）的启停归 `run-config-manager`（配置本身在 `.run/`）。
 
 run configuration 的**静态事实**（Before launch、env、docker 源、services）不抄进 workflow：
-用 `tools.ide.list_run_configurations` / `inspect_run_configuration` 现读。
+用 `tools.ide.list_run_configurations` / `tools.ide.inspect_run_configuration` 现读。
 workflow 里只写**操作知识**：跑前跑后、就绪判据、热加载、谁能触发、失败怎么办。
 
 ## 触发与授权（必须先问，不能猜）
