@@ -49,7 +49,7 @@ export function remoteShellPrompt(request) {
 }
 
 /**
- * `/docker-deploy` 注入的提示词：部署走 IDE 的 `ide_run_docker`。
+ * `/docker-deploy` 注入的提示词：部署走 IDE 的 `tools.ide.run_docker`。
  *
  * @param {string} request
  */

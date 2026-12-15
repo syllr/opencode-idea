@@ -272,9 +272,9 @@ export function remoteShellTool(toolset) {
             '在远程服务器上执行一条命令，返回输出与退出码。' +
             '用户说“去某台机器上执行 / 看日志”、或提到部署机 / 开发机 / 测试机时用它 —— 不要自己拼 ssh / scp。\n' +
             '- 每条命令是一条独立 SSH 连接：cd / export 不会跨命令保留，需要目录就传 workingDirectory。\n' +
-            '- 命令在 300s 内没结束时返回文本里的 `runID`（且没有 `exitCode`）：命令仍在远端运行，**不会因为这次超时被杀**。\n' +
+            `- 命令在 ${RUN_WAIT_MS / 1000}s 内没结束时返回文本里的 \`runID\`（且没有 \`exitCode\`）：命令仍在远端运行，**不会因为这次超时被杀**。\n` +
             '- 接着看后续输出就**直接再调 remote_shell 并传 `runID`**。**不要 sleep、不要等待、不要重跑原命令** —— ' +
-            '每次调用最多等 300s，命令一结束就立刻返回。\n' +
+            `每次调用最多等 ${RUN_WAIT_MS / 1000}s，命令一结束就立刻返回。\n` +
             '- 返回里出现 `exitCode` = 命令**已经结束**，结果已经给全了：**不要再用这个 runID 调用**。\n' +
             '- 等待只有三种正确形态：有返回值就等它返回；有状态就在同一条命令里轮询终态（sleep 0.5 只放在循环里）；有事件就监听事件，超时只作为失败上界。**不要单独发 sleep N 当等待**：同步接口不要 & 到后台，容器/服务状态用条件轮询。\n' +
             '- 常驻型命令别直接调（docker run 不带 -d、compose up、tail -f、watch、前台 server）：' +
@@ -283,7 +283,7 @@ export function remoteShellTool(toolset) {
             '- 多条命令别写成 `a && b && nohup c &` —— & 会作用到整条链，cd / 准备步骤一起被扔进后台，' +
             '后面的命令就和它抢时序；要后台就单独一条，其它用 ; 分隔。\n' +
             '- 参数只有 `server` / `command` / `workingDirectory` / `runID` 四个，没有第五个；' +
-            '等待窗口固定 300s，不能通过参数改，命令再长也是「拿 runID 再调一次」。\n' +
+            `等待窗口固定 ${RUN_WAIT_MS / 1000}s，不能通过参数改，命令再长也是「拿 runID 再调一次」。\n` +
             '- 启动 / 停止远端进程或部署不归这里管，用 IDE 的 run configuration 工具。\n' +
             '不传 server 时返回当前可用的机器列表；传错服务器名时也会返回全部可用服务器，按列表重新调用即可。',
         input: {
@@ -661,17 +661,4 @@ function noCredentialsText(server) {
     }
     return `服务器 "${server.name}" 用密码认证，但没有密码。在 IDE 的 SSH Configurations 里重新填一次密码（` +
         `引用的那条可能已被删除），或在 hosts.json 里直接填 password。`;
-}
-
-/** @param {number} bytes */
-export function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB'];
-    let value = bytes;
-    let unit = 0;
-    while (value >= 1024 && unit < units.length - 1) {
-        value /= 1024;
-        unit += 1;
-    }
-    return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
 }

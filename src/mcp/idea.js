@@ -389,7 +389,7 @@ export async function probeProject(port, projectPath, options = {}) {
   }
   const result = message.result;
   if (result?.isError === true) {
-    const detail = textOf(result);
+    const detail = toolResultText(result);
     // 只有 IDE 明确说“项目没打开”才是 no-project；其它 isError 是服务没答好。
     if (/Unable to determine the target project|doesn't correspond to any open project/i.test(detail)) {
       return {state: PROBE_NO_PROJECT, detail};
@@ -398,7 +398,7 @@ export async function probeProject(port, projectPath, options = {}) {
   }
   const payload = (result?.structuredContent && typeof result.structuredContent === 'object')
     ? result.structuredContent
-    : textJsonOf(result);
+    : toolResultJson(result);
   const reported = typeof payload?.projectPath === 'string' && payload.projectPath !== ''
     ? payload.projectPath
     : undefined;
@@ -460,7 +460,7 @@ function initializePayload() {
     params: {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'opencode-idea', version: '0.1.23' },
+      clientInfo: { name: 'opencode-idea', version: '0.1.24' },
     },
   };
 }
@@ -507,8 +507,13 @@ function aborted(error) {
   return error?.name === 'AbortError' || error?.cause?.name === 'AbortError';
 }
 
-/** 工具结果里的文本，用于把 IDE 的原话带进日志。 */
-function textOf(result) {
+/**
+ * 工具结果里的文本（多个 text part 拼成一段）。
+ *
+ * 导出是因为 `plugin.js` 也要从 `get_project_context` 的结果里读 JSON —— 两处各写一份
+ * 「过滤 text part → 拼接 → JSON.parse」只会漂成两种行为。
+ */
+export function toolResultText(result) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   return parts
     .filter((part) => part?.type === 'text' && typeof part.text === 'string')
@@ -517,9 +522,9 @@ function textOf(result) {
 }
 
 /** 工具结果文本里的 JSON（IDE 把结构塞进 text 时用）。 */
-function textJsonOf(result) {
+export function toolResultJson(result) {
   try {
-    return JSON.parse(textOf(result));
+    return JSON.parse(toolResultText(result));
   } catch {
     return undefined;
   }

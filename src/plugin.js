@@ -65,6 +65,7 @@ import {
     PROBE_OK,
     probeProject,
     serverConfig,
+    toolResultJson,
 } from './mcp/idea.js';
 import {
     applyDescriptionOverrides,
@@ -218,7 +219,7 @@ export function projectEnvFromResult(result) {
     if (!result || result.isError === true) return undefined;
     const payload = (result.structuredContent && typeof result.structuredContent === 'object')
         ? result.structuredContent
-        : textJson(result);
+        : toolResultJson(result);
     // 新形状把环境塞在 `env` 下（沿 `get_project_context` 的字段分组）；
     // 旧形状是顶层 `{PATH, variables}`，两条都认，调用方不用关心版本。
     const nested = payload?.env && typeof payload.env === 'object' ? payload.env : payload;
@@ -270,21 +271,6 @@ function normalizeProjectEnv(value) {
     return {PATH, variables};
 }
 
-/** @param {{ content?: unknown } | undefined} result */
-function textJson(result) {
-    const parts = Array.isArray(result?.content) ? result.content : [];
-    const text = parts
-        .filter((part) => part?.type === 'text' && typeof part.text === 'string')
-        .map((part) => part.text)
-        .join('\n');
-    if (!text) return undefined;
-    try {
-        return JSON.parse(text);
-    } catch {
-        return undefined;
-    }
-}
-
 /**
  * Parse a `get_project_context.servers` result into the plugin's own server shape.
  *
@@ -300,7 +286,7 @@ export function ideServersFromResult(result) {
     if (!result || result.isError === true) return [];
     const payload = (result.structuredContent && typeof result.structuredContent === 'object')
         ? result.structuredContent
-        : textJson(result);
+        : toolResultJson(result);
     const servers = /** @type {{ servers?: unknown }} */ (payload)?.servers;
     if (!Array.isArray(servers)) return [];
 
@@ -1237,7 +1223,7 @@ export default {
                 /** @type {Record<string, unknown>} */
                 const payload = (result.structuredContent && typeof result.structuredContent === 'object')
                     ? /** @type {Record<string, unknown>} */ (result.structuredContent)
-                    : textJson(result) ?? {};
+                    : toolResultJson(result) ?? {};
                 const env = projectEnvFromResult(result);
                 ideContext = {
                     projectPath: typeof payload.projectPath === 'string' ? payload.projectPath : projectPath,
@@ -1285,7 +1271,7 @@ export default {
             });
             const payload = (result.structuredContent && typeof result.structuredContent === 'object')
                 ? result.structuredContent
-                : textJson(result);
+                : toolResultJson(result);
             /** @param {unknown} value */
             const names = (value) => Array.isArray(value)
                 ? value.filter((name) => typeof name === 'string')
