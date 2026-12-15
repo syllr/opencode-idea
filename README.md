@@ -138,7 +138,7 @@ server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 
 | 工具 | 作用 |
 | --- | --- |
 | `remote_list_servers` | 服务器 + deployment；带 `[IDE]` / `[项目]` / `[全局]` 来源、`⚠`、推送状态 |
-| `remote_shell` | 在远端执行一条命令；60 秒内没结束返回 `runID`，续查同样是 60 秒窗口、命令结束立即返回 |
+| `remote_shell` | 在远端执行一条命令；300 秒内没结束返回 `runID`，续查同样是 300 秒窗口、命令结束立即返回 |
 | `tools.ide.upload_deployment` | 本地目录 → 远端目录；同步等到传完，同一 deployment 单飞，`force: true` 取消旧的并替换 |
 | `tools.ide.download_deployment` | 远端目录 → 本地目录；同样同步等待、单飞、支持 `force` |
 
@@ -167,8 +167,8 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | docker（`docker-deploy`） | `tools.ide.run_docker` / `docker_status` |
 
 - `tools.ide.run_service` 已在跑 → `ALREADY_RUNNING`（不杀进程）；`force: true` 才停旧起新
-- `tools.ide.run_job` / `run_docker` 每次最多等 60s：没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
-  拿到 `runID` **立刻再调同一个工具**并传回去，同样等 60s、进程一结束就返回；不要 sleep、不要重跑
+- `tools.ide.run_job` / `run_docker` 每次最多等 300s：没结束就返回 `RUNNING` / `DEPLOYING` + `runID`。
+  拿到 `runID` **立刻再调同一个工具**并传回去，同样等 300s、进程一结束就返回；不要 sleep、不要重跑
 - `tools.ide.run_docker` 在跑 → `ALREADY_DEPLOYING` + 它的 `runID`；**docker-deploy 没有 force，不能取消**
 - 代码发布用 `tools.ide.run_docker({ runConfig, services?, build: true })`：docker-deploy 自己同步
   compose 构建上下文（按 `.dockerignore` 裁剪）并构建有 `build:` 段的服务；`build` 默认 false =

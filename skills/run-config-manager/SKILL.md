@@ -26,8 +26,8 @@ IDE 侧只有读和跑：`tools.ide.list_run_configurations` 列出现有配置�
 **选哪条工具由形态决定**：service → `tools.ide.run_service`（在跑就返回 `ALREADY_RUNNING`，`force: true` 才停旧起新）、
 job → `tools.ide.run_job`（等退出并回 `exitCode`）、docker → `tools.ide.run_docker`。项目侧只需要记这一条。
 
-job / docker 是「先拿 runID 再续等」：每次最多等 60s，没结束返回 `RUNNING` / `DEPLOYING` + `runID`；
-拿到 `runID` 就立刻再调同一个工具并传回去，同样是 60s 窗口、进程一结束立刻返回 —— 继续用同一个 runID 续等。
+job / docker 是「先拿 runID 再续等」：每次最多等 300s，没结束返回 `RUNNING` / `DEPLOYING` + `runID`；
+拿到 `runID` 就立刻再调同一个工具并传回去，同样是 300s 窗口、进程一结束立刻返回 —— 继续用同一个 runID 续等。
 
 下面两条是完整路径：本地配置，和 Docker 部署配置。
 
@@ -41,7 +41,7 @@ job / docker 是「先拿 runID 再续等」：每次最多等 60s，没结束�
 3. **静态检查**。`tools.ide.inspect_run_configuration`：报 unknown 是文件没被 IDE 加载（`type` / 文件名不对，
    IDE 有 1–2 秒延迟）；`typeKnown: false` 是类型 id 写错；`warnings` 非空或 `options` 缺字段是字段名写错。
 4. **真跑**。按形态选：service 用 `tools.ide.run_service`（只等触发，起没起看 `tools.ide.service_status`）；
-   job 用 `tools.ide.run_job`（等退出并回 `exitCode`；超过 60s 返回 `runID`，拿着它继续调）。
+   job 用 `tools.ide.run_job`（等退出并回 `exitCode`；超过 300s 返回 `runID`，拿着它继续调）。
 ## Docker 部署配置（`docker-deploy`）：从零到能跑
 
 `type="docker-deploy"` 是一条 **Deploy to Docker** 配置：源是 Docker Compose / Dockerfile / Docker Image，
@@ -64,8 +64,8 @@ job / docker 是「先拿 runID 再续等」：每次最多等 60s，没结束�
    - `build: true` 会同步 compose 构建上下文（按 `.dockerignore` 裁剪）、构建有 `build:` 段的服务
      （含选中服务的 `depends_on` 依赖）并 `up`；
    - `build` 默认 false = `--no-build`，只重启已有镜像；日志里的 `up --no-build` 不代表不能构建；
-   - 最多等 60s：`DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
-   - 拿到 `runID` 就立刻再调并传回去（同样等 60s，结束即返回），继续用同一个 runID 续等；
+   - 最多等 300s：`DEPLOYED` / `FAILED`，或 `DEPLOYING` + `runID`；
+   - 拿到 `runID` 就立刻再调并传回去（同样等 300s，结束即返回），继续用同一个 runID 续等；
    - 同一配置已在部署 → `ALREADY_DEPLOYING` + 它的 `runID`；**Docker 部署不能取消**（没有 force；
      `upload_deployment` 的 `force` 是取消文件传输，不是 Docker 部署）；
    - 失败先看返回里的 `Deployment output (tail)`。出现 `only one connection allowed` / `healthcheck failed`
