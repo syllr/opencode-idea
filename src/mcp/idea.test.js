@@ -4,6 +4,7 @@ import {
   closeIdeSession,
   MCP_STREAM_PATH,
   ideProjectPath,
+  ideSessionRevision,
   PROBE_DOWN,
   PROBE_NO_PROJECT,
   PROBE_OK,
@@ -109,6 +110,29 @@ describe('callTool', () => {
     });
     expect(initializes).toBe(2);
     await closeIdeSession(64342, '/project', { fetchImpl });
+  });
+
+  it('bumps the session revision when a 404 forces a re-initialize', async () => {
+    let initializes = 0;
+    let toolCalls = 0;
+    const fetchImpl = vi.fn(async (_url, options) => {
+      if (options.method === 'DELETE') return new Response(null, { status: 200 });
+      const body = JSON.parse(options.body);
+      if (body.method === 'initialize') {
+        initializes += 1;
+        return json({ jsonrpc: '2.0', id: 1, result: {} }, { 'mcp-session-id': `s-${initializes}` });
+      }
+      toolCalls += 1;
+      if (toolCalls === 1) return new Response('', { status: 404 });
+      return json({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'ok' }] } });
+    });
+
+    expect(ideSessionRevision(64342, '/project', { fetchImpl })).toBe(0);
+    await callTool(64342, '/project', 'get_project_modules', {}, { fetchImpl });
+    expect(ideSessionRevision(64342, '/project', { fetchImpl })).toBe(1);
+    await closeIdeSession(64342, '/project', { fetchImpl });
+    // 卸载/删除配置后重置代次，下一次接入从 0 开始不误判为过期。
+    expect(ideSessionRevision(64342, '/project', { fetchImpl })).toBe(0);
   });
 
   it('shares one initialize between concurrent calls', async () => {

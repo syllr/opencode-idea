@@ -79,6 +79,10 @@ const SESSION_IDLE_TTL_MS = 5 * 60_000;
 
 /** key = port | fetch 实现 | 规范化项目路径；fetch 身份进 key 是为了测试里不同假端点互不串。 */
 const sessionCache = new Map();
+// MCP 服务代次：同一个 key 的缓存 session 因为 IDE 重启被 404 失效并重建时 +1。
+// OpenCode 自己的 MCP 客户端在 SSE 断线后仍可能报 connected；这个代次是插件直连侧能
+// 最早观测到的「IDE 这一代服务已经换了」信号，用来判断已注册绑定是否过期。
+const sessionRevisions = new Map();
 const sessionInflight = new Map();
 const fetchIds = new WeakMap();
 let nextFetchId = 1;
@@ -167,7 +171,21 @@ async function ensureSession(port, projectPath, options = {}) {
  */
 export function invalidateIdeSession(port, projectPath, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
-  void closeCachedSession(sessionKey(port, projectPath, fetchImpl), fetchImpl);
+  const key = sessionKey(port, projectPath, fetchImpl);
+  sessionRevisions.set(key, (sessionRevisions.get(key) ?? 0) + 1);
+  void closeCachedSession(key, fetchImpl);
+}
+
+/**
+ * 读当前 key 的 MCP 服务代次。只有因 404 重建缓存 session 时才会增长。
+ *
+ * @param {number} port
+ * @param {string} projectPath
+ * @param {{ fetchImpl?: typeof fetch }} [options]
+ */
+export function ideSessionRevision(port, projectPath, options = {}) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  return sessionRevisions.get(sessionKey(port, projectPath, fetchImpl)) ?? 0;
 }
 
 /**
@@ -180,7 +198,11 @@ export function invalidateIdeSession(port, projectPath, options = {}) {
  */
 export function closeIdeSession(port, projectPath, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
-  return closeCachedSession(sessionKey(port, projectPath, fetchImpl), fetchImpl);
+  const key = sessionKey(port, projectPath, fetchImpl);
+  const run = closeCachedSession(key, fetchImpl);
+  // 插件卸载 / 删除配置后，下一次接入从新的代次开始。
+  sessionRevisions.delete(key);
+  return run;
 }
 
 /**

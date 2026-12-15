@@ -13,40 +13,22 @@
 //   3. registers the shipped skills (`skills/<id>/SKILL.md`) — marked projects
 //      only, and each one also gated on the IDE tools it drives.
 //
-// A root that was never configured is left untouched. Everything is manual:
-// setup does NOT probe or connect any IDE. The commands probe, open the IDE, and
-// load the MCP server + guidance on demand.
+// 未写过标记的 root 完全不动；setup 只读标记，不探测、不连接 IDE。接入由
+// `/open-in-ide` 触发：写标记 → 探测（必要时 open -a）→ 注册 `ide` MCP → 拉环境变量。
 //
-// `/open-in-ide` opens the configured project in its IDE, waits until its MCP
-// endpoint is ready, registers it as `ide`, and keeps the config in
-// `ctx.storage`. A live endpoint alone does NOT mean our project is open there
-// (the running IDE may have a different project open), so the open flow asks the
-// IDE directly — one project-scoped MCP call — and runs `open -a` only when the
-// project is not open yet.
+// 连接状态只有一份事实源（见 ide-connection.js）：
+//   * 插件直连 IDE 的 health（含 MCP 服务代次 generation，IDE 重启导致 404 重建时 +1）；
+//   * 已注册进 OpenCode 的 applied 绑定（port + projectPath + generation + tools ready）；
+//   * 配置标记 config。
 //
-// Recovery is request-driven: there is NO background polling. The config gates it,
-// and it fires from three places, each observing a real fact:
-//   * the `prompt` hook, when the project is configured but this plugin instance
-//     has no IDE server at all. That is exactly what a fresh instance looks like
-//     after OpenCode evicted the project's Location services (the Location's
-//     LayerMap uses `idleTimeToLive: "60 minutes"`) or after the process
-//     restarted — setup deliberately does not connect, so without this the
-//     session would stay tool-less until the user ran `/open-in-ide` by hand.
-//     `prompt` is awaited before the request is built, so the message that
-//     triggers it already carries the tools;
-//   * the `context` hook, when a request that HAD IDE tools no longer does;
-//   * the `execute.after` hook, when an IDE tool call fails in a way that means
-//     the IDE MCP is not usable (the server dropped, or the project is not open
-//     in the IDE). A plain business error is classified apart and left alone.
+// `ctx.mcp.list()` 的 connected 只作参考：OpenCode 2.5.1 在 SSE 断线后状态不会变，
+// 旧工具也会残留；真正判断是否过期要靠 health.generation 与 applied 比较。
 //
-// Two rules make that recovery survive a cold IDE instead of dying quietly:
-//   * the probe reports WHAT it saw (`ok` / `no-project` / `down` / `busy`), and
-//     only the last one is retried in place — see `probeProjectNow`;
-//   * failures are REMEMBERED across messages (`probeFailures`): each further
-//     attempt waits longer, and a project that keeps failing gets a truthful
-//     "we stopped reconnecting" guidance instead of a claim that a reconnect is
-//     under way. Before this, every message re-ran the same doomed attempt and
-//     nothing was logged, so a dead session looked exactly like a lazy model.
+// 所有入口（prompt / context / 工具错误 / 10s 同步 / 重试定时器）都只调用同一个串行化
+// 的 `ensureConnection`：探测 → 必要时拉起（受 guard/冷却约束）→ 按需拆装注册 → 拉 env。
+// 10s 同步走插件自己的 MCP session；IDE 重启后旧 session 404 重建会让 generation 增长，
+// 下一轮同步立刻触发后台重建注册（≤10s 兜底）。busy 只退避不拉起，down/no-project 才允许
+// `open -g`；失败按 1/2/4 秒退避并记日志，`/open-in-ide` 可绕过冷却。
 //
 // `Plugin.define` from `@opencode/plugin` is an identity function, so a plain
 // `{ id, setup }` object is the whole plugin contract. Exporting it directly
@@ -58,6 +40,7 @@ import {statSync} from 'node:fs';
 import {
     callTool,
     closeIdeSession,
+    ideSessionRevision,
     PROBE_DOWN,
     PROBE_INITIALIZE_TIMEOUT_MS,
     PROBE_NO_PROJECT,
@@ -76,6 +59,7 @@ import {
 import {appendDirectoryTreeTruncationNotice, appendIdeStructuredOutput} from './mcp/idea-tool-output.js';
 import {currentProjectPath} from './project.js';
 import {RETRY_BACKOFF_MS, retryDelayMs} from './backoff.js';
+import {deriveConnection, healthFromProbe, nextProbeFailure} from './ide-connection.js';
 import {
     autoLaunchSupported,
     createLaunchGuard,
@@ -171,14 +155,6 @@ const IDE_CONTEXT_POLL_MS = 10000;
 // 并触发 UI 刷新，给 10s 的余量；仍然是一个有界上限，不会挂住命令。
 const IDE_CONFIG_TIMEOUT_MS = 10000;
 
-// 跨实例保留的 busy 重试链：本地插件热加载会换实例，闭包里的定时器会跟着丢。
-const BUSY_STATE = globalThis[Symbol.for('opencode-idea.busy-state')] ??= {
-    retries: new Map(),
-    attempts: new Map(),
-};
-const launchStates = globalThis[Symbol.for('opencode-idea.launch-states')] ??= new Map();
-// 后台自愈的最小间隔也按项目存，避免换实例后立刻重复拉起。
-const LAST_REVIVE_AT = globalThis[Symbol.for('opencode-idea.last-revive-at')] ??= new Map();
 // The project environment is also re-read while the session runs (SDK / Maven
 // settings can change under a live IDE). One read per minute per session is
 // plenty: a shell that starts within the window reuses the cached value.
@@ -775,6 +751,7 @@ export default {
      *     toolRefreshTimeoutMs?: number,
      *     executionTimeoutMs?: number,
      *     feedback?: false | 'message',
+     *     syncPollIntervalMs?: number,
      *   },
      *   command?: {
      *     transform: (cb: (editor: { add: (definition: {
@@ -874,6 +851,7 @@ export default {
         // 空数组回退默认冷却：`createLaunchGuard` 拿空表会算出 NaN，冷却永远不生效。
         const launchCooldownsMs = launchCooldownOverride.length > 0 ? launchCooldownOverride : undefined;
         const launchMaxAttempts = asPositiveNumber(options.launchMaxAttempts, undefined);
+        const syncPollIntervalMs = asPositiveNumber(options.syncPollIntervalMs, IDE_CONTEXT_POLL_MS);
 
         /** @type {Array<{ dispose: () => Promise<void> | void }>} */
         let registrations = [];
@@ -894,19 +872,30 @@ export default {
         /** @type {{ dispose: () => Promise<void> | void } | undefined} */
         let skillRegistration;
         let disposed = false;
-        /** 10s 定时同步：全量合并 IDE 映射与 hosts.json（幂等，不变就不写）。 */
-        let contextTimer;
-        let contextPollInFlight = false;
 
-        // Latches when a request showed the IDE tools are gone. It is cleared
-        // only by a successful rebuild. It is set from the `context` hook (a request
-        // that HAD the tools no longer does); the `prompt` hook also heals without
-        // this latch when the instance has no registration at all.
-        let needsRebuild = false;
-        // Set once a request in this session actually carried IDE tools, so a
-        // later request without them is a DROP of this session's own connection —
-        // not a root that simply never connected.
-        let wasServing = false;
+        // IDE 直连侧最近一次观测到的健康快照：{ state, port, projectPath, generation, at }。
+        // generation 是 mcp/idea.js 的 MCP 服务代次，IDE 重启导致 404 重建时增长。
+        /** @type {{ state?: string, port?: number, projectPath?: string, generation?: number, at: number } | undefined} */
+        let health;
+        // 当前已注册进 OpenCode 的绑定；空表示没有有效注册。
+        /** @type {{ port: number, projectPath: string, generation: number, ready: boolean } | null} */
+        let applied = null;
+        /**
+         * 连接协调器的运行态：所有探测退避、拉起守卫、后台重试、10s 同步定时器都只在这里，
+         * 不再散落成多个 latch。
+         */
+        const control = {
+            probeFailures: {count: 0, nextAt: 0, state: undefined, at: 0},
+            guard: createLaunchGuard({cooldownsMs: launchCooldownsMs, maxAttempts: launchMaxAttempts}),
+            noticeSent: false,
+            retryTimer: undefined,
+            retryAttempts: 0,
+            lastBackgroundAt: 0,
+            ensureInFlight: undefined,
+            /** 10s 定时同步：更新健康快照并合并 IDE 映射 / hosts.json。 */
+            syncTimer: undefined,
+            syncInFlight: false,
+        };
 
         // root 项目的环境变量（`get_project_context` 的结果）。连接成功后才会有值；
         // 每次 shell 创建时读它，出 TTL 就同一次同步重拉（5s 上限，失败不注入）。
@@ -1030,16 +1019,16 @@ export default {
         // 先解析一次，请求钩子之后就能同步读到。
         await readConfig();
 
-        /** 注销当前注册的全部 IDE server。 */
+        /** 注销当前注册的全部 IDE server，并清掉与旧连接绑定的缓存。 */
         const deactivateIde = async () => {
             // 连接不复存在，环境变量缓存也一起作废：下一条 shell 不会再拿到旧项目的 PATH。
             projectEnv = undefined;
             projectEnvAt = 0;
             ideContext = undefined;
-            stopContextPoll();
+            applied = null;
+            stopSyncPoll();
             const current = registrations.slice();
             registrations.length = 0;
-            activeBindings = [];
             if (current.length === 0) return;
             for (const registration of current) {
                 try {
@@ -1060,29 +1049,46 @@ export default {
             }
         };
 
-        /**
-         * IDE 是否真的连着。
-         *
-         * Code Mode 下工具不再出现在请求的工具快照里，所以不能再靠"快照里有 `ide_*`"判断。
-         * 以 MCP 连接状态为准（`ctx.mcp.list()`），更老/更新的客户端没有这个 API 时退回工具目录。
-         */
-        const ideServing = async () => {
-            if (typeof ctx.mcp?.list === 'function') {
-                try {
-                    const result = await ctx.mcp.list();
-                    const server = (result?.data ?? []).find((entry) => entry?.name === ROOT_SERVER_NAME);
-                    const status = server?.status?.status;
-                    if (status === 'connected') return true;
-                    // 明确的失败态：不要拿残留工具骗自己。
-                    if (status === 'failed' || status === 'disabled' || status === 'needs_auth') return false;
-                    // pending / 没有条目：连接还在建立。以注册表里的工具为准（Code Mode 下也在）。
-                    return await hasIdeTools();
-                } catch {
-                    // 查询失败时退回工具目录，不要因此误判成"没连"
-                }
+        /** 读 OpenCode 侧 `ide` server 的状态；拿不到时回退工具目录。 */
+        const readMcpStatus = async () => {
+            if (typeof ctx.mcp?.list !== 'function') return 'unknown';
+            try {
+                const result = await ctx.mcp.list();
+                const server = (result?.data ?? []).find((entry) => entry?.name === ROOT_SERVER_NAME);
+                return server?.status?.status ?? 'none';
+            } catch {
+                return 'unknown';
             }
-            return hasIdeTools();
         };
+
+        /**
+         * 当前连接结论（唯一事实源）。
+         *
+         * 不只信 OpenCode 的 `connected`：结合已注册绑定与插件直连观测到的服务代次，
+         * 才能发现「IDE 重启了但 OpenCode 状态还停在 connected」这种假存活。
+         */
+        const connectionSnapshot = async () => {
+            const status = await readMcpStatus();
+            // 明确的 connected / failed 等状态不需要再扫一遍工具目录；只有 pending / none /
+            // unknown 才回退到注册表工具判断，避免每个 agent-loop step 都多一次 tool.list。
+            const needsTools = status !== 'connected'
+                && status !== 'failed'
+                && status !== 'disabled'
+                && status !== 'needs_auth';
+            const tools = needsTools ? await hasIdeTools() : false;
+            const view = deriveConnection({
+                configured: Boolean(config),
+                applied,
+                health,
+                mcpStatus: status,
+                hasTools: tools,
+                sameProjectPath,
+            });
+            return {...view, status};
+        };
+
+        /** 兼容命令守卫 / guidance 用的「IDE 是否可用」布尔。 */
+        const ideServing = async () => (await connectionSnapshot()).connected;
 
         const waitForIdeTools = async () => {
             if (typeof ctx.tool?.list !== 'function') return false;
@@ -1105,7 +1111,6 @@ export default {
         };
 
         /**
-        /**
          * 最近一次探测命中的 MCP 端口。
          *
          * IDEA 的 MCP 端口**会漂**：2026.3 起用户可自配，端口被占时 IDEA 又会静默上浮
@@ -1116,8 +1121,6 @@ export default {
          * @type {number | undefined}
          */
         let activeIdePort;
-        /** 当前注册的绑定（端口 + 项目）；空表示没有有效注册。 */
-        let activeBindings = [];
 
         /**
          * IDE 的 MCP 端口：优先用最近一次探测命中的端口，没探测过（或上次扫空了）时
@@ -1133,7 +1136,7 @@ export default {
          * 只取 root：PATH 的语义是"这个会话的基础环境"，按子目录分流会把同一份
          * shell 状态切成几套互不相干的 PATH。
          *
-         * 这是**连接的硬条件**：`reconcileOnce` 只有它成功才算 ready，失败时
+         * 这是**连接的硬条件**：注册流程只有它成功才算 ready，失败时
          * `/open-in-ide` 报 `env-unready`，不会静默降级成"工具有了但环境是空的"。
          *
          * @returns {Promise<boolean>}
@@ -1337,26 +1340,63 @@ export default {
         };
 
         /** 停掉 10s 定时同步（连接断开 / 插件回收时）。 */
-        const stopContextPoll = () => {
-            if (contextTimer === undefined) return;
-            clearInterval(contextTimer);
-            contextTimer = undefined;
+        const stopSyncPoll = () => {
+            if (control.syncTimer === undefined) return;
+            clearInterval(control.syncTimer);
+            control.syncTimer = undefined;
         };
 
         /**
-         * 一轮定时同步：全量合并（每一次都跑，靠下游的幂等保证没有副作用）。
+         * 一轮 10s 同步：先更新 IDE 健康快照，再合并 deployment 与 hosts.json。
          *
-         * 方向：
-         *   hosts.json 是 deployment 的唯一事实源 → 推 IDE（以 hosts 为准）；
-         *   IDE 有、hosts.json 没有 → 只记录为 `ideOnlyDeployments` 并报告，**不自动导入**。
+         * 这里不再用 OpenCode 的 `connected` 挡在前面：那正是 IDE 重启后假存活、永远
+         * 发现不了 404 重建的根源。`fetchIdeContext` 走插件自己的 MCP session，IDE 重启后
+         * 旧 session 会收到 404 → 自动重建 → 服务代次 generation +1；代次与已注册绑定不一致
+         * 就触发后台重建注册。
          */
-        const pollContext = async () => {
-            if (disposed || !config || contextPollInFlight) return;
-            contextPollInFlight = true;
+        const pollIdeSync = async () => {
+            if (disposed || !config || control.syncInFlight) return;
+            control.syncInFlight = true;
             try {
-                if (!(await ideServing())) return;
+                const port = portFor();
                 const context = await fetchIdeContext({force: true}).catch(() => undefined);
-                if (!context) return;
+                if (disposed || !config) return;
+                if (!context) {
+                    // IDE 暂时不可达：更新事实，并做一次不拉起的后台探测（端口漂移 / 恢复都能
+                    // 在一个同步周期内接上；拉起仍由请求/工具错误路径按 guard 决定）。
+                    if (health?.state !== PROBE_DOWN) {
+                        health = {
+                            state: PROBE_DOWN,
+                            port,
+                            projectPath,
+                            generation: undefined,
+                            at: Date.now(),
+                        };
+                    }
+                    triggerBackgroundEnsure({
+                        reason: 'poll-recover',
+                        allowLaunch: false,
+                        budgetMs: Math.min(PROMPT_PROBE_BUDGET_MS, mcpProbeTimeoutMs),
+                    });
+                    return;
+                }
+                const generation = ideSessionRevision(port, projectPath);
+                const generationChanged = Boolean(applied)
+                    && (applied.generation !== generation || applied.port !== port);
+                health = {
+                    state: PROBE_OK,
+                    port,
+                    projectPath,
+                    generation,
+                    at: Date.now(),
+                };
+                if (generationChanged) {
+                    logEvent('ide.session.restarted', {project: projectPath, port, generation});
+                    // 代次变化是明确的过期信号，直接重建，不受后台自愈节流影响；
+                    // 每 10s 才走到这里，且 ensureConnection 自身会合并并发调用。
+                    void ensureConnection({reason: 'poll', forceRebuild: true}).catch(() => {
+                    });
+                }
                 // 无状态全量：每轮都合并。两边都没变时 `mergeIdeDeployments` 不写盘、
                 // `sync_deployments` 返回 unchanged，所以这一轮没有副作用。
                 try {
@@ -1379,19 +1419,19 @@ export default {
                 }
                 await syncHostsAndIde();
             } finally {
-                contextPollInFlight = false;
+                control.syncInFlight = false;
             }
         };
 
-        /** 连上 IDE 后启动 10s 定时同步；重复调用是空操作。 */
-        const startContextPoll = () => {
-            if (contextTimer !== undefined || disposed) return;
-            contextTimer = setInterval(() => {
-                void pollContext();
-            }, IDE_CONTEXT_POLL_MS);
+        /** 连上 IDE 后启动 10s 同步+兜底探测；重复调用是空操作。 */
+        const startSyncPoll = () => {
+            if (control.syncTimer !== undefined || disposed) return;
+            control.syncTimer = setInterval(() => {
+                void pollIdeSync();
+            }, syncPollIntervalMs);
             // Node 的 timer 不阻挡进程退出；OpenCode 插件进程里也一样。
-            contextTimer.unref?.();
-            void pollContext();
+            control.syncTimer.unref?.();
+            void pollIdeSync();
         };
 
         const remoteToolset = createRemoteToolset({
@@ -1523,250 +1563,102 @@ export default {
             });
         };
 
-        const activateIde = async (bindings) => {
+        /** 把一次成功探测的端口 + 服务代次写成已注册绑定。 */
+        const activateIde = async (binding) => {
             const mcpRegistration = await ctx.mcp.transform((editor) => {
-                for (const binding of bindings) {
-                    editor.set(
-                        binding.project.server,
-                        serverConfig(binding.port, binding.project.path, {executionTimeoutMs}),
-                    );
-                }
+                editor.set(
+                    binding.project.server,
+                    serverConfig(binding.port, binding.project.path, {executionTimeoutMs}),
+                );
             });
             registrations = [mcpRegistration];
-            activeBindings = bindings.map((binding) => ({
+            applied = {
                 port: binding.port,
                 projectPath: binding.project.path,
-            }));
+                generation: binding.generation,
+                ready: false,
+            };
             const ready = await refreshIdeTools();
             if (ready) {
+                applied.ready = true;
                 await ensureToolOverrides();
-                startContextPoll();
+                startSyncPoll();
             }
             return ready;
         };
 
-        /**
-         * 重连一次，返回这次连接走到了哪一步：
-         * - `ready`：工具目录 + root 环境变量都到位；
-         * - `tools`：server 注册了，但工具目录没落地；
-         * - `env`：工具可用，但 `get_project_context` 没取到；
-         * - `offline`：有配置，但这次探测证明 IDE 端连不上/没服务这个项目；
-         * - `none`：没有可连的项目 / 未配置 / 本次不探测。
-         *
-         * `offline` 与 `none` 必须分开：`none` 是"不用连"，`offline` 是"该连但连不上"。
-         * 混在一起正是之前"每条消息都从零重试、失败后被静默丢掉"的根源。
-         *
-         * @param {{ probeIde?: boolean, budgetMs?: number, force?: boolean }} [options]
-         *   `force` 只影响“要不要重建注册”，不会绕过拉起限制。
-         * @returns {Promise<'ready' | 'tools' | 'env' | 'busy' | 'offline' | 'none'>}
-         */
-        const reconcileOnce = async ({probeIde = true, budgetMs, force = false} = {}) => {
-            if (disposed) return 'none';
+        // ---- 连接协调器的退避 / 重试状态 ----
 
-            // 未配置：没有任何项目要接入。
-            if (!config) {
-                await deactivateIde();
-                resetProbeFailures();
-                return 'none';
-            }
-            // Manual: only the commands probe the IDE. Setup calls this with
-            // `probeIde: false` so it never connects until a command asks.
-            if (!probeIde) {
-                await deactivateIde();
-                return 'none';
-            }
-
-            const project = currentProject();
-            if (!project) return 'none';
-            // 探测没成功时**不要**把它记成"没有可连的项目"：那是把"暂时连不上"当成
-            // "这个项目不需要 IDE"。返回 `offline` 并把原因留在失败状态里，调用方才能
-            // 决定是等、是拉起、还是让用户开 MCP。
-            const probe = await probeProjectNow(project, {budgetMs});
-            if (probe.state === PROBE_BUSY) {
-                // 端点活着、只是没答完（索引/忙）：保留现有注册，按 1/2/4 重试，
-                // 绝不拆掉重建、也绝不拉起 IDE。
-                recordProbeFailure(PROBE_BUSY);
-                scheduleBusyRetry(project.path);
-                return 'busy';
-            }
-            if (probe.state !== PROBE_OK) {
-                await deactivateIde();
-                recordProbeFailure(probe.state);
-                // down / no-project 也继续按 1/2/4 探测；拉起只由 ensureProject 的
-                // guard 控制，探测本身不该因为 3 次拉起失败就停掉。
-                scheduleBusyRetry(project.path);
-                return 'offline';
-            }
-            // 探测期间配置被删 / 插件被回收：不要往一个已经失效的实例里注册。
-            if (disposed || !config) {
-                await deactivateIde();
-                return 'none';
-            }
-            const bindings = [{project, port: probe.port}];
-            // 快路径：绑定没变、不是用户强制重连、也没有掉线标记，且工具其实还在 ——
-            // 不要为了再注册一遍去断一次 MCP 连接。busy 重试成功、重复 reconcile 都会
-            // 走到这里。
-            const sameBinding = activeBindings.length === 1
-                && activeBindings[0].port === probe.port
-                && sameProjectPath(activeBindings[0].projectPath, project.path);
-            if (!force && !needsRebuild && sameBinding && await hasIdeTools()) {
-                if (!(await loadProjectEnv())) {
-                    recordProbeFailure('env');
-                    scheduleBusyRetry(project.path);
-                    return 'env';
-                }
-                needsRebuild = false;
-                resetProbeFailures();
-                return 'ready';
-            }
-
-            // Always tear the servers down and register them again. OpenCode's reconcile
-            // SKIPS a re-`set` whose config is unchanged, so re-registering without a
-            // teardown would leave a dropped server in place forever. The commands and
-            // the request hooks are rare; rebuilding costs one restart, which is the
-            // right trade for never leaving a dead registration behind.
-            await deactivateIde();
-            const toolsReady = await activateIde(bindings);
-            if (!toolsReady) {
-                recordProbeFailure('tools');
-                scheduleBusyRetry(project.path);
-                return 'tools';
-            }
-            // 环境变量是连接完成的最后一步：拉不到就等于这次连接没做完，
-            // 调用方（`/open-in-ide`、自愈）会据此重试，而不是当作 ready。
-            //
-            // 失败时**不要**清退避：否则下一条消息会立刻再拆装一次 MCP server，
-            // 变成"每条消息重启一次"。
-            if (!(await loadProjectEnv())) {
-                recordProbeFailure('env');
-                scheduleBusyRetry(project.path);
-                return 'env';
-            }
-            needsRebuild = false;
-            resetProbeFailures();
-            return 'ready';
+        const clearRetry = () => {
+            if (control.retryTimer !== undefined) clearTimeout(control.retryTimer);
+            control.retryTimer = undefined;
+            control.retryAttempts = 0;
         };
 
-        // Serialize reconciles so overlapping callers can never register/activate
-        // the IDE concurrently (which would leak registrations).
-        let reconcileChain = Promise.resolve();
-        const enqueue = (task) => {
-            const next = reconcileChain.then(task);
-            reconcileChain = next.then(
-                () => {
-                },
-                () => {
-                },
-            );
-            return next;
-        };
-        const reconcile = (options) => enqueue(() => reconcileOnce(options));
-
-        /**
-         * busy 的跨消息重试：1s → 2s → 4s → 4s…
-         *
-         * 同一项目只保留一条定时器；命中即停；down/no-project 交给拉起策略，不再走这里。
-         *
-         * @param {string} path
-         */
-        const scheduleBusyRetry = (path) => {
-            if (BUSY_STATE.retries.has(path)) return;
-            const attempt = BUSY_STATE.attempts.get(path) ?? 0;
-            if (attempt >= BUSY_RETRY_MAX_ATTEMPTS) {
-                // 后台链到此为止：之后只由用户消息的自愈触发，不再自己定闹钟。
-                logEvent('ide.probe.retry.exhausted', {project: path, attempts: attempt});
-                return;
-            }
-            const delay = retryDelayMs(attempt);
-            const timer = setTimeout(() => {
-                BUSY_STATE.retries.delete(path);
-                if (disposed || !config) return;
-                BUSY_STATE.attempts.set(path, attempt + 1);
-                void reconcile({
-                    probeIde: true,
-                    budgetMs: Math.min(PROMPT_PROBE_BUDGET_MS, mcpProbeTimeoutMs),
-                }).catch(() => {
-                });
-            }, delay);
-            timer.unref?.();
-            BUSY_STATE.retries.set(path, timer);
-        };
-
-        /** @param {string} path */
-        const clearBusyRetry = (path) => {
-            const timer = BUSY_STATE.retries.get(path);
-            if (timer) clearTimeout(timer);
-            BUSY_STATE.retries.delete(path);
-            BUSY_STATE.attempts.delete(path);
-        };
-
-        /**
-         * 探测/重连的失败状态。**跨消息保留**，这是退避的前提：之前每条消息都从零开始
-         * 单发一次，所以同一堵墙被撞了 11 分钟。
-         */
-        const probeFailures = {count: 0, nextAt: 0, state: undefined, at: 0};
-
-        /** 一次探测成功：清掉失败状态，恢复正常节奏。 */
         const resetProbeFailures = () => {
-            clearBusyRetry(projectPath);
-            if (probeFailures.count > 0) logEvent('ide.probe.recovered', {after: probeFailures.count});
-            probeFailures.count = 0;
-            probeFailures.nextAt = 0;
-            probeFailures.state = undefined;
-            probeFailures.at = 0;
+            if (control.probeFailures.count > 0) {
+                logEvent('ide.probe.recovered', {after: control.probeFailures.count});
+            }
+            control.probeFailures = {count: 0, nextAt: 0, state: undefined, at: 0};
+            clearRetry();
         };
 
-        /**
-         * 记一次探测失败，并按次数安排下一次最早何时再试。
-         *
-         * @param {string} state 探测结论（`down` / `busy` / `no-project`）
-         */
+        /** 记一次探测失败，并按次数安排下一次最早何时再试。 */
         const recordProbeFailure = (state) => {
-            probeFailures.count += 1;
-            probeFailures.state = state;
-            probeFailures.at = Date.now();
-            const wait = retryDelayMs(probeFailures.count - 1);
-            probeFailures.nextAt = probeFailures.at + wait;
+            const next = nextProbeFailure(control.probeFailures, state, {
+                now: Date.now(),
+                retryDelay: retryDelayMs,
+            });
+            control.probeFailures = {
+                count: next.count,
+                state: next.state,
+                at: next.at,
+                nextAt: next.nextAt,
+            };
             logEvent('ide.probe.failed', {
                 state,
-                failures: probeFailures.count,
-                retryInMs: wait,
+                failures: next.count,
+                retryInMs: next.wait,
                 project: projectPath,
             });
         };
 
-        /** 现在是否处在跨消息退避里（`/open-in-ide` 不理会它，用户是显式要连）。 */
-        const probeCoolingDown = () => Date.now() < probeFailures.nextAt;
+        /** 现在是否处在跨消息退避里（`/open-in-ide` 不理会它）。 */
+        const probeCoolingDown = () => Date.now() < control.probeFailures.nextAt;
 
+        /** 统一的失败重试定时器：只探测/注册，不负责拉起（拉起由 ensureOnce 决策）。 */
+        const scheduleRetry = () => {
+            if (control.retryTimer !== undefined) return;
+            if (control.retryAttempts >= BUSY_RETRY_MAX_ATTEMPTS) {
+                logEvent('ide.probe.retry.exhausted', {project: projectPath, attempts: control.retryAttempts});
+                return;
+            }
+            const delay = retryDelayMs(control.retryAttempts);
+            const timer = setTimeout(() => {
+                control.retryTimer = undefined;
+                if (disposed || !config) return;
+                control.retryAttempts += 1;
+                void ensureConnection({
+                    reason: 'retry',
+                    budgetMs: Math.min(PROMPT_PROBE_BUDGET_MS, mcpProbeTimeoutMs),
+                    allowLaunch: false,
+                }).catch(() => {
+                });
+            }, delay);
+            timer.unref?.();
+            control.retryTimer = timer;
+        };
 
-        /**
-         * **单次**探测，不重试。从 `IDE_PORTS.idea` 起向上扫最多 `IDEA_PORT_SCAN_SPAN`
-         * 个端口（默认 64342~64361），`ok` 即命中并记住该端口。
-         *
-         * 为什么扫：IDEA 的 MCP 端口**会漂** —— 2026.3 起用户可自配；端口被占时 IDEA
-         * 自己还会静默上浮（`findFirstFreePort` 逐个 +1）。回环上拒连是即时的，扫描的
-         * 代价只在"端口开着但不应答"这种少数情况，由共享预算约束。
-         *
-         * 结论优先级：`ok`（命中即返回）> `busy`（某个端口在但没答完，值得退避重试）
-         * > `no-project`（扫到过 IDE 但没这个项目，比"没检测到服务"可操作）> `down`
-         * （整个范围都没有）。`busy` 不中断扫描，扫完整个范围再返回。
-         *
-         * @param {{ path: string }} project
-         * @param {number} remainingMs 预算里还剩多少
-         * @returns {Promise<{ state: string, port?: number, projectPath?: string, detail?: string }>}
-         */
+        const launchGaveUp = () => control.guard.exhausted();
+
+        // ---- 探测 ----
+
         const probeAttempt = async (project, remainingMs) => {
             const start = IDE_PORTS.idea;
             if (typeof start !== 'number') return {state: PROBE_DOWN, detail: 'no-port'};
-            // 扫描的预算是**动态的**：每个端口从还剩的时间里取自己的一份。没有这个
-            // 钳制，一排"开着但不应答"的端口会各吃满一次 initialize 超时，单次扫描
-            // 最多 20 × 5s，远超调用方给的总预算。
+            // 扫描的预算是动态的：每个端口从还剩的时间里取自己的一份。没有这个钳制，
+            // 一排"开着但不应答"的端口会各吃满一次 initialize 超时，远超总预算。
             const deadline = Date.now() + remainingMs;
-            // 两段预算：initialize 只判"端点在不在"（短、失败要快），get_project_context 才
-            // 判"项目在不在"（要碰项目模型，冷启动就是慢）。
-            //
-            // 单次尝试有自己的上限，否则第一次 `busy` 就会把整个预算吃光，"重试"永远
-            // 不会发生。
             let sawNoProject;
             let sawBusy;
             let last = {state: PROBE_DOWN, port: start};
@@ -1779,8 +1671,7 @@ export default {
                     initializeTimeoutMs,
                     callTimeoutMs: Math.min(remaining, probeAttemptTimeoutMs),
                 });
-                // 探到了项目、但不是这个目录（IDE 会把子目录解析到父项目）：算"没打开"，
-                // 记下来继续扫 —— 多个 IDE / 多个端口下，别的端口可能正在服务这个项目。
+                // 探到了项目、但不是这个目录：算"没打开"，继续扫别的端口。
                 if (result.state === PROBE_OK && !sameProjectPath(result.projectPath, project.path)) {
                     last = {...result, state: PROBE_NO_PROJECT, port, detail: `serving ${result.projectPath}`};
                     sawNoProject ??= last;
@@ -1789,30 +1680,21 @@ export default {
                 last = {...result, port};
                 if (result.state === PROBE_OK) {
                     activeIdePort = port;
-                    // 起始端口之外命中 = 端口漂移，值得留一条线上可见的证据。
                     if (port !== start) logEvent('ide.probe.drift', {port});
                     return last;
                 }
                 if (result.state === PROBE_BUSY) {
-                    // 记下来但**继续扫**：低端口被一个半死的监听占住时，真正的 IDE
-                    // 往往在更高的漂移端口上。立刻返回等于把扫描能力作废。
                     sawBusy ??= {...result, port};
                     last = sawBusy;
                     continue;
                 }
-                // down：这个端口没有 MCP，继续扫下一个。
             }
-            // 整个范围都没有 `ok`：记住的命中端口一并作废，下轮从头重扫。
             activeIdePort = undefined;
             return sawBusy ?? sawNoProject ?? last;
         };
 
         /**
-         * 一次**逻辑**探测：在预算内按退避重试，直到结论明确。
-         *
-         * 只有 `busy` 值得重试 —— 它表示"端点可能有，只是没答完"，等一会儿常常就好了。
-         * `down`（连不上）和 `no-project`（服务正常、项目没开）在同一个请求里再试也不会
-         * 变，交给调用方决定是拉起 IDE 还是别动。
+         * 一次逻辑探测：预算内只对 `busy` 退避重试；`down` / `no-project` 直接返回结论。
          *
          * @param {{ path: string }} project
          * @param {{ budgetMs?: number }} [options]
@@ -1823,7 +1705,6 @@ export default {
             let attempt = 0;
             let last = {state: PROBE_DOWN, port: portFor()};
             for (;;) {
-                // 退避期间用户可能删了配置或插件被回收：立刻停，别把这条链拖住。
                 if (disposed || !config) return last;
                 const remaining = deadline - Date.now();
                 if (remaining <= 0) break;
@@ -1838,22 +1719,15 @@ export default {
         };
 
         /**
-         * `open -a` only requests activation/opening. A cold IDE needs time before
-         * its bundled MCP server listens, so poll until the endpoint appears AND
-         * answers for THIS project. This is the step that makes a single
-         * `/open-in-ide` enough on a cold start.
-         *
-         * 轮询间隔走统一的 `RETRY_BACKOFF_MS`（1s → 2s → 4s）。
+         * 拉起 IDE 后轮询直到它开始服务这个项目（冷启动可能几十秒）。
          *
          * @param {{ path: string }} project
-         * @returns {Promise<{ state: string, port?: number, projectPath?: string, detail?: string }>}
          */
         const waitForProjectServer = async (project) => {
             const deadline = Date.now() + mcpStartTimeoutMs;
             let attempt = 0;
             let last = {state: PROBE_DOWN, port: portFor()};
             while (Date.now() < deadline) {
-                // 用户中途执行 `/delete-in-ide`：不要再替一个已删除的项目等 IDE。
                 if (disposed || !config) return last;
                 last = await probeAttempt(project, Math.max(1, deadline - Date.now()));
                 if (last.state === PROBE_OK) return last;
@@ -1866,277 +1740,223 @@ export default {
             return last;
         };
 
-        /**
-         * 本项目的启动状态：in-flight、拉起冷却、是否已发过通知。
-         *
-         * 按项目路径分开：不同项目的插件实例互不影响；同一个项目的重复调用仍然共享
-         * 一次拉起（re-entrant）。
-         */
-        const launchStateFor = (path) => {
-            let state = launchStates.get(path);
-            if (!state) {
-                state = {
-                    /** @type {Promise<IdeCommandResult> | undefined} */
-                    inFlight: undefined,
-                    noticeSent: false,
-                    guard: createLaunchGuard({cooldownsMs: launchCooldownsMs, maxAttempts: launchMaxAttempts}),
-                };
-                launchStates.set(path, state);
+        /** 把探测结论写进唯一 health 事实；只有 ok 才记录该端口的服务代次。 */
+        const noteProbe = (project, result) => {
+            // busy（索引/未答完）不是掉线：已有健康注册时保留原代次，只刷新观测时间，
+            // 否则一次忙探会把已注册绑定误判成过期，触发不必要的重建/告警。
+            if (result?.state === PROBE_BUSY && health?.state === PROBE_OK && applied?.ready) {
+                health = {...health, at: Date.now()};
+                return health;
             }
-            return state;
-        };
-
-        /** 自动拉起是不是已经连续失败到上限（只影响拉起，不影响探测）。 */
-        const launchGaveUp = () => launchStateFor(projectPath).guard.exhausted();
-
-        /**
-         * 确保 `project` 的 IDE 正开着、并且打开着这个项目；返回它的端口。
-         *
-         * @param {{ path: string, server: string, app: string }} project
-         * @param {{
-         *   onUnavailable?: (result: IdeCommandResult) => Promise<boolean>,
-         *   budgetMs?: number,
-         *   force?: boolean,
-         * }} [options] `force` = 用户显式要连（`/open-in-ide`）：跳过自动拉起的历史
-         *   冷却与预算。自动重连（`reviveIde`）永远不带它 —— 那正是冷却要挡的东西。
-         * @returns {Promise<IdeCommandResult>}
-         */
-        const ensureProject = (project, {onUnavailable, budgetMs, force = false} = {}) => {
-            const state = launchStateFor(project.path);
-            if (state.inFlight) {
-                if (!force) return state.inFlight;
-                // 用户显式要连：先等后台那次结束，再按 force 语义重新跑一遍。直接复用
-                // 后台那次会把「被冷却挡下」的结果当成用户这次的结果，等于没拉起。
-                return state.inFlight
-                    .catch(() => undefined)
-                    .then(() => ensureProject(project, {onUnavailable, budgetMs, force}));
-            }
-            const reportUnavailable = async (opened, probeState) => {
-                if (state.noticeSent || typeof onUnavailable !== 'function') return;
-                // Fast-fail: notify as soon as the endpoint is known to be missing so
-                // the user can enable MCP + Brave Mode and retry the command.
-                const delivered = await onUnavailable({
-                    status: 'mcp-unavailable',
-                    opened,
-                    project,
-                    state: probeState,
-                });
-                if (delivered) state.noticeSent = true;
-            };
-            const run = (async () => {
-                // 用户显式要连：清掉上一次自动重连留下的通知与后台重试链，
-                // 这一次的结果必须重新上屏（否则 busy 时会静默通过）。
-                if (force) {
-                    state.noticeSent = false;
-                    clearBusyRetry(project.path);
-                }
-                // 已经开着并且就打开着这个项目：什么都不用做。
-                const serving = await probeProjectNow(project, {budgetMs});
-                // 探测期间用户可能执行了 /delete-in-ide，或插件被 dispose：不要再拉起。
-                if (disposed || !config) return {status: 'not-configured'};
-                if (serving.state === PROBE_OK) {
-                    state.guard.reset();
-                    state.noticeSent = false;
-                    resetProbeFailures();
-                    return {status: 'connected', port: serving.port, project, unavailableNoticeSent: false};
-                }
-                if (serving.state === PROBE_BUSY) {
-                    // IDE 在、只是没答完（索引/忙）：只退避重试，绝不拉起。
-                    recordProbeFailure(PROBE_BUSY);
-                    scheduleBusyRetry(project.path);
-                    // 显式命令要把"还在索引"说出来；后台自愈没有回调，这里是空操作。
-                    await reportUnavailable(false, PROBE_BUSY);
-                    return {
-                        status: 'mcp-unavailable',
-                        opened: false,
-                        project,
-                        state: PROBE_BUSY,
-                        unavailableNoticeSent: state.noticeSent,
-                    };
-                }
-                // 需要一个 app 才能拉起。拿不到 app 的原因有两种，交给 autoLaunchSupported 区分。
-                const app = launchEnabled ? ideAppName() : undefined;
-                if (!app) {
-                    recordProbeFailure(serving.state);
-                    return {status: autoLaunchSupported() ? 'disabled' : 'manual-launch', project};
-                }
-                if (!force && (state.guard.exhausted() || state.guard.coolingDown())) {
-                    // 拉起次数用完 / 冷却中：只探测，不再 open -g。
-                    scheduleBusyRetry(project.path);
-                    await reportUnavailable(false, serving.state);
-                    return {
-                        status: 'mcp-unavailable',
-                        opened: false,
-                        project,
-                        state: serving.state,
-                        unavailableNoticeSent: state.noticeSent,
-                    };
-                }
-                if (force) {
-                    // 用户显式执行 `/open-in-ide`：把自动重连留下的冷却/次数清掉，这一次
-                    // 必须真的去拉起。否则"三次失败后放弃"会把用户的主动修复也挡在门外
-                    // （实测：还有个 180s 冷却时，`/open-in-ide` 直接报 mcp-unavailable）。
-                    state.guard.reset();
-                    state.noticeSent = false;
-                }
-                if (disposed || !config) return {status: 'not-configured'};
-                state.guard.markSpawn();
-                logEvent('ide.launch', {project: project.path, attempt: state.guard.state().attempts, reason: serving.state});
-                const launched = await openInIde(project.path, {app, background: !force});
-                if (!launched) {
-                    logEvent('ide.launch.failed', {project: project.path});
-                    recordProbeFailure(serving.state);
-                    return {status: 'launch-failed', project};
-                }
-                const started = await waitForProjectServer(project);
-                if (started.state === PROBE_OK) {
-                    state.guard.reset();
-                    state.noticeSent = false;
-                    resetProbeFailures();
-                    return {status: 'connected', port: started.port, project, unavailableNoticeSent: false};
-                }
-                logEvent('ide.launch.timeout', {project: project.path, state: started.state, detail: started.detail});
-                recordProbeFailure(started.state);
-                scheduleBusyRetry(project.path);
-                await reportUnavailable(true, started.state);
-                return {
-                    status: 'mcp-unavailable',
-                    opened: true,
-                    project,
-                    state: started.state,
-                    unavailableNoticeSent: state.noticeSent,
-                };
-            })();
-            state.inFlight = run;
-            void run
-                .catch(() => {
-                })
-                .then(() => {
-                    if (state.inFlight === run) state.inFlight = undefined;
-                });
-            return run;
+            const generation = result?.state === PROBE_OK && typeof result.port === 'number'
+                ? ideSessionRevision(result.port, project.path)
+                : undefined;
+            health = healthFromProbe(result, {projectPath: project.path, generation});
+            return health;
         };
 
         /**
-         * `/open-in-ide` 的主流程：让每个已登记项目的 IDE 都就绪，然后把它们注册进
-         * OpenCode。
+         * 让 OpenCode 侧的 `ide` 注册与当前 health 匹配：
+         * 绑定 + 服务代次都相同且工具在，走快路径只检查 env；否则拆掉旧注册重建。
          *
-         * 现在只有一个项目，拉起它配置的 IDE 即可。
-         *
-         * @param {{ onUnavailable?: (result: IdeCommandResult) => Promise<boolean> }} [options]
-         * @returns {Promise<IdeCommandResult>}
+         * @returns {Promise<'ready' | 'tools' | 'env'>}
          */
-        const runOpenInIdea = async ({onUnavailable, budgetMs, force, rebuild = false} = {}) => {
+        const registerBinding = async ({port, generation, force = false}) => {
+            const project = currentProject();
+            if (!project) return 'tools';
+            const sameBinding = Boolean(applied)
+                && applied.port === port
+                && sameProjectPath(applied.projectPath, project.path)
+                && applied.generation === generation;
+            if (!force && sameBinding && applied.ready && await hasIdeTools()) {
+                if (!(await loadProjectEnv())) {
+                    recordProbeFailure('env');
+                    scheduleRetry();
+                    return 'env';
+                }
+                control.guard.reset();
+                control.noticeSent = false;
+                resetProbeFailures();
+                return 'ready';
+            }
+            // 必须拆旧再注册：OpenCode 对配置未变的 re-set 会跳过，死连接会一直留着。
+            await deactivateIde();
+            const toolsReady = await activateIde({project, port, generation});
+            if (!toolsReady) {
+                recordProbeFailure('tools');
+                scheduleRetry();
+                return 'tools';
+            }
+            if (!(await loadProjectEnv())) {
+                recordProbeFailure('env');
+                scheduleRetry();
+                return 'env';
+            }
+            control.guard.reset();
+            control.noticeSent = false;
+            resetProbeFailures();
+            return 'ready';
+        };
+
+        /** 只发一次「不可用」通知（命令路径用于 fast-fail）。 */
+        const reportUnavailable = async (notice, onUnavailable) => {
+            if (control.noticeSent || typeof onUnavailable !== 'function') return false;
+            const delivered = await onUnavailable(notice);
+            if (delivered) control.noticeSent = true;
+            return delivered;
+        };
+
+        /**
+         * 单次连接驱动（由 ensureConnection 串行化后调用）：
+         * 探测 → 必要时拉起 → 按 health 注册/重建 → 拉 env。
+         *
+         * 返回统一命令结果；`allowLaunch: false` 时遇到 down/no-project 只返回 `offline`，
+         * 由调用方决定是否在后台触发拉起（prompt 钩子用这个保持消息不阻塞）。
+         */
+        const ensureOnce = async ({
+            budgetMs,
+            force = false,
+            forceRebuild = false,
+            allowLaunch = true,
+            onUnavailable,
+        } = {}) => {
+            if (disposed) return {status: 'not-configured'};
+            if (!config) {
+                await deactivateIde();
+                return {status: 'not-configured'};
+            }
             const project = currentProject();
             if (!project) return {status: 'not-configured'};
-            const result = await ensureProject(project, {onUnavailable, budgetMs, force});
-            if (result.status !== 'connected') {
-                // busy 时保留现有注册；只有确认 offline 才拆。
-                if (result.state !== PROBE_BUSY) {
-                    await reconcile({probeIde: false}).catch(() => {
-                    });
-                }
-                return result;
+            if (force) {
+                control.noticeSent = false;
+                clearRetry();
+                control.guard.reset();
             }
-            let stage = 'none';
-            try {
-                // 重新探测一次并注册：ensureProject 只保证 IDE 就绪，注册要按"现在真的
-                // 打开着这个项目"重来一遍，这样 `/open-in-ide` 每次都是同一套结果。
-                // `rebuild` 只影响“要不要重建注册”：传输层报错时工具快照可能还在，
-                // 但客户端连接已经坏了，必须重建；它不会像 force 那样绕过拉起限制。
-                stage = await reconcile({probeIde: true, budgetMs, force: force || rebuild});
-            } catch {
-                // capability load is best effort; feedback still matters
-            }
-            if (stage === 'ready') return {status: 'connected', port: result.port, project};
-            if (stage === 'busy') {
-                return {status: 'mcp-unavailable', opened: false, project, state: PROBE_BUSY};
-            }
-            // IDE 已连上、但 env 没拉到：连接按"没做完"处理，命令会要求重试，
-            // 而不是报一个看起来成功的 connected。
-            if (stage === 'env') return {status: 'env-unready', port: result.port, project};
-            // ensureProject 说连上了、重新探测却说连不上：IDE 在这两次之间变了。
-            // 按"连不上"报，别报成 tools-loading（那句会让用户以为马上就好）。
-            if (stage === 'offline') {
-                return {
-                    status: 'mcp-unavailable',
-                    opened: true,
-                    project,
-                    state: probeFailures.state,
-                };
-            }
-            return {...result, status: 'tools-loading', project};
-        };
 
-        /**
-         * Coalesced background reconnect.
-         *
-         * The `context` hook latches the rebuild the moment a request shows the tools
-         * are gone, but a latch alone only fires on the NEXT user message — one whole
-         * turn later, which is exactly the gap that made a dead session sit there
-         * until `/open-in-ide` was run by hand. This runs out of band (it never
-         * blocks the request) so the next request — the following agent-loop step, or
-         * any later message — already carries the tools again.
-         *
-         * @returns {Promise<void>}
-         */
-        /** @type {Promise<void> | undefined} */
-        let reviveInFlight;
-        const reviveIde = () => {
-            // 配置 gate 住每一次重连，包括后台发起的那些：后台尝试绝不能把用户已经用
-            // `/delete-in-ide` 删掉的项目重新拉起来。
-            if (disposed || !config) return Promise.resolve();
-            if (reviveInFlight) return reviveInFlight;
-            // `context` 钩子每个 agent-loop step 都跑，而"没有工具"在同一步里可能连着出现
-            // 好几次（工具续跑）。一次重连本身要重建注册，不能被这种频率放大成 churn。
-            const lastReviveAt = LAST_REVIVE_AT.get(projectPath) ?? 0;
-            if (Date.now() - lastReviveAt < retryDelayMs(RETRY_BACKOFF_MS.length - 1)) return Promise.resolve();
-            LAST_REVIVE_AT.set(projectPath, Date.now());
-            const run = (async () => {
-                try {
-                    const result = await runOpenInIdea();
-                    // `/delete-in-ide` 可能在这期间落地；它赢。
-                    if (!config) {
-                        await deactivateIde();
-                        return;
-                    }
-                    if (result.status === 'connected') {
-                        needsRebuild = false;
-                        return;
-                    }
-                    logEvent('ide.revive.failed', {
-                        status: result.status,
-                        state: result.state,
-                        opened: result.opened,
-                        failures: probeFailures.count,
-                    });
-                } catch {
-                    // best effort: the latch stays set, and the prompt hook retries
-                }
-            })();
-            reviveInFlight = run;
-            void run.then(() => {
-                if (reviveInFlight === run) reviveInFlight = undefined;
+            const finishWithStage = (port, stage) => {
+                control.guard.reset();
+                control.noticeSent = false;
+                if (stage === 'ready') return {status: 'connected', port, project};
+                if (stage === 'tools') return {status: 'tools-loading', port, project};
+                return {status: 'env-unready', port, project};
+            };
+
+            const serving = await probeProjectNow(project, {budgetMs});
+            if (disposed || !config) return {status: 'not-configured'};
+            noteProbe(project, serving);
+
+            if (serving.state === PROBE_OK) {
+                const stage = await registerBinding({
+                    port: serving.port,
+                    generation: health.generation,
+                    force: force || forceRebuild,
+                });
+                if (disposed || !config) return {status: 'not-configured'};
+                return finishWithStage(serving.port, stage);
+            }
+
+            if (serving.state === PROBE_BUSY) {
+                recordProbeFailure(PROBE_BUSY);
+                scheduleRetry();
+                const notice = {status: 'mcp-unavailable', opened: false, project, state: PROBE_BUSY};
+                await reportUnavailable(notice, onUnavailable);
+                return {...notice, unavailableNoticeSent: control.noticeSent};
+            }
+
+            // down / no-project：旧注册已经确认不可用，先拆掉，别让残留的 connected 继续骗人。
+            if (applied || registrations.length > 0) await deactivateIde();
+            // 只有自动拉起能力存在时才值得 open。
+            const app = launchEnabled ? ideAppName() : undefined;
+            if (!app) {
+                recordProbeFailure(serving.state);
+                return {status: autoLaunchSupported() ? 'disabled' : 'manual-launch', project};
+            }
+            if (!allowLaunch) {
+                recordProbeFailure(serving.state);
+                scheduleRetry();
+                return {status: 'offline', state: serving.state, project, port: undefined};
+            }
+            if (!force && (control.guard.exhausted() || control.guard.coolingDown())) {
+                scheduleRetry();
+                const notice = {status: 'mcp-unavailable', opened: false, project, state: serving.state};
+                await reportUnavailable(notice, onUnavailable);
+                return {...notice, unavailableNoticeSent: control.noticeSent};
+            }
+            if (force) {
+                control.guard.reset();
+                control.noticeSent = false;
+            }
+            control.guard.markSpawn();
+            logEvent('ide.launch', {
+                project: project.path,
+                attempt: control.guard.state().attempts,
+                reason: serving.state,
             });
-            return run;
+            const launched = await openInIde(project.path, {app, background: !force});
+            if (!launched) {
+                logEvent('ide.launch.failed', {project: project.path});
+                recordProbeFailure(serving.state);
+                scheduleRetry();
+                return {status: 'launch-failed', project};
+            }
+            const started = await waitForProjectServer(project);
+            if (disposed || !config) return {status: 'not-configured'};
+            noteProbe(project, started);
+            if (started.state === PROBE_OK) {
+                const stage = await registerBinding({
+                    port: started.port,
+                    generation: health.generation,
+                    force: force || forceRebuild,
+                });
+                if (disposed || !config) return {status: 'not-configured'};
+                return finishWithStage(started.port, stage);
+            }
+            logEvent('ide.launch.timeout', {project: project.path, state: started.state, detail: started.detail});
+            recordProbeFailure(started.state);
+            scheduleRetry();
+            const notice = {status: 'mcp-unavailable', opened: true, project, state: started.state};
+            await reportUnavailable(notice, onUnavailable);
+            return {...notice, unavailableNoticeSent: control.noticeSent};
         };
 
-        // Setup never probes or connects any IDE — everything is on the commands.
-        await reconcile({probeIde: false});
+        // 协调器串行队列：重叠的钩子/命令/重试不会并发拆装同一个 MCP 注册。
+        let ensureChain = Promise.resolve();
+        const enqueueEnsure = (task) => {
+            const next = ensureChain.then(task);
+            ensureChain = next.then(
+                () => {
+                },
+                () => {
+                },
+            );
+            return next;
+        };
 
         /**
-         * 把命令结果送上屏。
-         *
-         * **成功**走 `session.synthetic`：这是"入库 + 不调度模型"的通道（TUI 自己发"编辑器
-         * 上下文"就走它）。消息进 `session_inbox`，下一次交互随上下文送达 —— 一条"已连接"
-         * 的提示不值得一次模型调用：在 48 万 token 的会话里那是一次 64 秒的往返。
-         * `connected` / `deleted` / `synced` 都算成功，见 `QUIET_FEEDBACK_STATUSES`。
-         *
-         * **失败**仍走 `session.prompt`（立刻上屏）：用户需要马上知道该去开 MCP / 打开
-         * 项目，模型也据此避开 IDE 工具 —— 这种提示晚一轮才到就失去意义了。
-         *
-         * 老版本 OpenCode 没有 `synthetic` 时全部退回 user 消息。
+         * 唯一连接入口。`force`（用户显式 `/open-in-ide`）会等前一次结束再按 force 重跑；
+         * 其余调用共享同一条在飞任务。
          */
+        const ensureConnection = (options = {}) => {
+            if (!options.force && control.ensureInFlight) return control.ensureInFlight;
+            const run = enqueueEnsure(() => ensureOnce(options));
+            if (options.force) return run;
+            const tracked = run.finally(() => {
+                if (control.ensureInFlight === tracked) control.ensureInFlight = undefined;
+            });
+            control.ensureInFlight = tracked;
+            return tracked;
+        };
+
+        /** 后台自愈入口：节流避免每个 agent-loop step 重复撞墙。 */
+        const triggerBackgroundEnsure = (options = {}) => {
+            if (disposed || !config) return;
+            const now = Date.now();
+            if (now - control.lastBackgroundAt < retryDelayMs(RETRY_BACKOFF_MS.length - 1)) return;
+            control.lastBackgroundAt = now;
+            void ensureConnection({reason: 'background', ...options}).catch(() => {
+            });
+        };
+
         const sendFeedback = async (input, result) => {
             if (feedback !== 'message') return false;
             const text = ideFeedback(result);
@@ -2224,8 +2044,9 @@ export default {
                         }
                         /** @type {boolean} */
                         let unavailableNoticeSent = false;
-                        const result = await runOpenInIdea({
+                        const result = await ensureConnection({
                             // 用户显式要接入：不受自动重连的冷却/次数限制。
+                            reason: 'command',
                             force: true,
                             onUnavailable: async (notice) => {
                                 unavailableNoticeSent = await sendFeedback(input, notice);
@@ -2248,9 +2069,11 @@ export default {
                     description: '删除本项目的 IDE 配置:注销 IDE MCP 并清除登记',
                     execute: async (input) => {
                         const cleared = await writeConfig(null);
-                        // 注销全部 server。走串行化的 reconcile，所以在飞的重建（另一个
+                        // 注销全部 server。走串行化的连接队列，所以在飞的重建（另一个
                         // `/open-in-ide`、请求期自愈）不会在配置已删之后再注册回来。
-                        await reconcile({probeIde: false});
+                        await enqueueEnsure(async () => {
+                            await deactivateIde();
+                        });
                         // 插件自己的 MCP session 也一起关掉；否则它会一直挂到空闲过期。
                         void closeIdeSession(portFor(), projectPath).catch(() => {
                         });
@@ -2506,103 +2329,83 @@ export default {
         // Hide the tools the model must not see, and point it at the rest. This hook
         // runs for every agent-loop step (including tool-driven continuations), so
         // it stays a cheap, I/O-free function of the request: it checks the cached
-        // config and this request's own tool snapshot, and takes no action.
-        //
-        // `event.tools` is this request's tool snapshot, and OpenCode's own registry
-        // adds IDE tools when the servers connect and drops them when they stop
-        // (`stopServer` publishes `mcp.tools.changed`, which the registry turns into
-        // a reload). So the snapshot is also the honest answer to "is the IDE
-        // serving?".
+        // config and the connection snapshot computed from local facts, and takes no
+        // action that probes the IDE synchronously.
         if (typeof ctx.session?.hook === 'function') {
             sessionRegistration = await ctx.session.hook('context', async (event) => {
-                // Code Mode 下请求快照里没有 IDE 工具（只有 `execute`），连接状态以 MCP 为准。
-                const serving = await ideServing();
+                const snapshot = await connectionSnapshot();
+                const serving = snapshot.connected;
                 if (serving) {
-                    wasServing = true;
                     // 兜底：连接是异步建立的，activateIde 那次可能还没看到工具。
-                    // 这里在工具真的出现后再补注册一次（只注册一次）。
                     await ensureToolOverrides();
-                } else if (config && registrations.length > 0) {
-                    // 本实例**注册过** server，而这次请求里没有 IDE 工具 —— 两种形状都该
-                    // 立刻重连:
-                    //   * `wasServing`：这个会话之前真的带着工具，现在没了（掉线）；
-                    //   * 没 `wasServing`：连接是在某次请求的处理过程中建立的，那一轮的
-                    //     工具快照早就定好了，所以"注册了却从没在请求里见过工具"。
-                    //     如果 IDE 在那之后、下一条消息之前死掉，旧条件（只认 wasServing）
-                    //     永远等不到 latch，会话就静默地没有工具 —— 实测撞到过。
-                    // 没注册（新实例）不由这里管：那是 `prompt` 钩子的 fresh 分支。
-                    needsRebuild = true;
-                    wasServing = false;
-                    // Do not wait for the next user message. The latch is read by the
-                    // `prompt` hook, which has ALREADY run for this request — so without
-                    // this the session would stay tool-less for the rest of the turn and
-                    // need one more message before anything happened.
-                    void reviveIde();
+                } else if (config && (snapshot.stale || applied)) {
+                    // 已注册但这次请求证明连接不可用（OpenCode 报失败、工具丢了、或服务代次过期）：
+                    // 不等到下一条用户消息，后台重建注册。
+                    triggerBackgroundEnsure({reason: 'context', forceRebuild: snapshot.stale});
                 }
                 if (config || serving) {
                     appendIdeRecoveryGuidance(event?.system, {
                         marked: Boolean(config),
                         serving,
-                        // 只有"确实试过并且放弃了"才说放弃。否则那句话是假的，而模型会
-                        // 原样转给你（线上就是连续 5 轮一声不吭）。
+                        // 只有"确实试过并且放弃了"才说放弃，否则模型会转述一句假话。
                         gaveUp: Boolean(config) && !serving && launchGaveUp(),
                     });
                 }
                 if (!injectGuidance) return;
-                // 两份模板：IDE 段只在 IDE 工具真的在本次请求里时注入；
-                // 通用段（原生工具 + 远端工具）与连接状态无关，始终出现。
+                // 两份模板：IDE 段只在本次请求真的可用时注入；通用段始终出现。
                 appendGuidance(event?.system, serving);
             });
 
-            // 自愈入口(钩子型)。OpenCode 会 await `prompt`,所以在这里修好的连接会在
-            // **本次请求**里就带上 IDE 工具,没有"先回一句正在重连、下一条才行"
-            // 的空窗。
-            //
-            // 两种"需要重连"的形状都从这里进:
-            //   * `needsRebuild` — 之前的请求已经证明工具没了;
-            //   * `registrations.length === 0` — 本插件实例压根没有注册任何 IDE server,这
-            //     正是 OpenCode 回收 Location 服务(LayerMap idleTimeToLive = 60 分钟)
-            //     或进程重启后新实例的样子。setup 故意不连接,没有这一步会话就会永久
-            //     没有工具,只能靠用户手敲 `/open-in-ide`。
-            //
-            // 探测本身走统一的 1s → 2s → 4s 退避：失败之后不是每条消息都重撞一次。
-            // 拉起 IDE 放在后台(`void reviveIde()`)，不阻塞这条消息。
+            // 自愈入口（钩子型）：OpenCode 会 await prompt，所以这里同步修好的连接在本次请求
+            // 里就能带上 IDE 工具。是否要修由 connectionSnapshot 推导（未注册 / 注册失败 /
+            // 服务代次过期），不再依赖散落的 latch。拉起 IDE 放后台，避免阻塞用户消息。
             promptRegistration = await ctx.session.hook('prompt', async (event) => {
                 if (disposed) return;
                 // hosts.json 可能被用户手改过：一次 stat，变了就静默对齐（不注入任何消息）。
                 reconcileHostsIfChanged();
-                // setup 那一刻 storage 可能还没就绪（读失败 → `undefined`，不是「没有标记」）：
-                // 这里补读，否则这个实例会永久停在"未配置"、对话永远不自动连。
+                // setup 那一刻 storage 可能还没就绪：这里补读，失败保持 undefined 下条消息重试。
                 if (config === undefined) await readConfig();
                 if (!config) return;
-                const fresh = registrations.length === 0;
-                if (!needsRebuild && !fresh) return;
-                // Never react to the plugin's own notices, or recovery would feed on
-                // itself. Match the notice TEXT, never `metadata.displayText`: OpenCode
-                // also sets `displayText` on ordinary user messages (it is the message
-                // text itself), so a displayText guard silently skips every real message
-                // — verified live, and it made this rebuild never run.
+                // 插件自己的通知不能触发自愈，否则会自己喂自己。
                 const text = event?.prompt?.text;
                 if (typeof text === 'string' && text.startsWith(NOTICE_PREFIX)) return;
-                // 冷却中：这条消息不再探测。没有这一步，五条消息会用同样的预算撞同一堵墙。
+                const snapshot = await connectionSnapshot();
+                if (snapshot.connected) {
+                    await ensureToolOverrides();
+                    return;
+                }
+                // 冷却中：这条消息不再探测，避免连发消息重复撞同一堵墙。
                 if (probeCoolingDown()) return;
                 try {
-                    // 只有"连接完整"（工具 + env 都到位）才清 latch；env 没拉到必须继续重试，
-                    // 否则会话会永久停在"工具有、环境是空的"这个中间态。
-                    const stage = await reconcile({probeIde: true, budgetMs: Math.min(PROMPT_PROBE_BUDGET_MS, mcpProbeTimeoutMs)});
-                    if (stage === 'ready') {
-                        needsRebuild = false;
-                        return;
+                    const budgetMs = Math.min(PROMPT_PROBE_BUDGET_MS, mcpProbeTimeoutMs);
+                    const pending = ensureConnection({
+                        reason: 'prompt',
+                        budgetMs,
+                        allowLaunch: false,
+                        forceRebuild: snapshot.stale,
+                    }).catch(() => undefined);
+                    // 不阻塞用户消息过久：如果后台正在等冷启动 IDE（最长 60s），本次请求最多
+                    // 等 prompt 预算就放行，后台连接完成后下一条消息自然带上工具。
+                    let waitTimer;
+                    const timedOut = new Promise((resolve) => {
+                        waitTimer = setTimeout(() => resolve(undefined), budgetMs + 500);
+                        waitTimer.unref?.();
+                    });
+                    const result = await Promise.race([pending, timedOut]);
+                    if (waitTimer !== undefined) clearTimeout(waitTimer);
+                    if (!result) return;
+                    if (
+                        result.status === 'offline'
+                        && (result.state === PROBE_DOWN || result.state === PROBE_NO_PROJECT)
+                        && launchEnabled
+                        && autoLaunchSupported()
+                        && !launchGaveUp()
+                    ) {
+                        // 端点不在 / 项目没开：`open -g` 有用，放后台执行。
+                        triggerBackgroundEnsure({reason: 'prompt-launch'});
                     }
-                    if (stage !== 'offline') return;
-                    // 该连却连不上：端点不在、或者项目没在 IDE 里打开 —— 这两种 `open -g`
-                    // 才有用。`busy`（IDE 在、只是没答完）已经在 reconcileOnce 里排了重试。
-                    const why = probeFailures.state;
-                    if (why !== PROBE_DOWN && why !== PROBE_NO_PROJECT) return;
-                    if (!launchEnabled || !autoLaunchSupported() || launchGaveUp()) return;
-                    void reviveIde();
                 } catch {
-                    // best effort: the latch stays set, the cooldown decides when to retry
+                    // best effort: 冷却决定下次重试时机
                 }
             });
 
@@ -2702,7 +2505,7 @@ export default {
                         );
                         return;
                     }
-                    const result = await runOpenInIdea({rebuild: true});
+                    const result = await ensureConnection({reason: 'tool-error', forceRebuild: true});
                     // 这里只关心"工具调用能不能重试"：IDE 连上了（port 有值）就够了。
                     // 环境变量没拉到属于后续 shell 的问题，由 `/open-in-ide` 与自愈去修，
                     // 不该让这次工具调用失去重试的提示。
@@ -2714,12 +2517,11 @@ export default {
 
         return async () => {
             disposed = true;
-            clearBusyRetry(projectPath);
-            LAST_REVIVE_AT.delete(projectPath);
-            launchStates.delete(projectPath);
-            // 等在飞的 reconcile 落地：它已经过了 `disposed` 检查时仍会把 `ide` server
-            // 注册进去，而那个注册只能由这里清。不等就会留下一个没人管理的死连接。
-            await reconcileChain.catch(() => undefined);
+            clearRetry();
+            stopSyncPoll();
+            // 等在飞的连接驱动落地：它可能仍会把 `ide` server 注册进去，而那个注册只能
+            // 由这里清。不等就会留下一个没人管理的死连接。
+            await ensureChain.catch(() => undefined);
             if (sessionRegistration) {
                 try {
                     await sessionRegistration.dispose();

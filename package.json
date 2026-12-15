@@ -19,6 +19,7 @@
     "src/project.js",
     "src/ide-launcher.js",
     "src/ide-guidance.js",
+    "src/ide-connection.js",
     "src/log.js",
     "src/remote/hosts.js",
     "src/remote/persist.js",

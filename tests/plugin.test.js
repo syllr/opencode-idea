@@ -1623,6 +1623,38 @@ describe('plugin setup', () => {
     await cleanup();
   });
 
+  it('rebuilds the IDE registration within one sync poll after the IDE MCP server restarts', async () => {
+    // 回归：IDE 重启后 OpenCode 侧仍是 connected、旧工具也还在，插件旧 session 会在下一次
+    // 10s 同步里收到 404 并重建（generation 增长）。不能等某次 IDE 工具调用或手动命令。
+    const fake = await startFakeIdeForProject();
+    running = fake.server;
+    const { ctx, state } = fakeCtx({
+      ports: [fake.port],
+      toolRefreshTimeoutMs: 100,
+      syncPollIntervalMs: 50,
+    });
+    const cleanup = await plugin.setup(ctx);
+    await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
+    const afterConnect = state.mcp;
+    const reloadsAfterConnect = state.mcpReload || 0;
+    // 等命令后的立即同步跑完，再模拟重启，确保是下一轮同步发现 404。
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // 模拟 IDE 重启：旧 MCP session 全部失效，新 initialize 才会拿到新 session。
+    fake.revokeSessions();
+
+    await waitFor(() => state.mcpReload > reloadsAfterConnect, 2000);
+    expect(state.mcp).toBe(afterConnect + 1);
+    expect(state.tools.some((tool) => tool.id?.startsWith('ide_'))).toBe(true);
+
+    // 重建后已是新代次：下一条消息不应再拆一次连接。
+    const stable = state.mcp;
+    await state.sessionHooks.prompt({ sessionID: 's1', prompt: { text: '继续' } });
+    expect(state.mcp).toBe(stable);
+
+    await cleanup();
+  });
+
   it('reconnects on its own when a request arrives without the tools', async () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;

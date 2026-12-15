@@ -256,11 +256,14 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | `toolRefreshTimeoutMs` | `5000` | 注册 MCP server 后等工具目录的上限 |
 | `executionTimeoutMs` | `600000` | 单次 IDE 工具调用硬上限 |
 | `feedback` | `"message"` | 成功走 synthetic 通知；失败立刻上屏；`false` 静默 |
+| `syncPollIntervalMs` | `10000` | IDE 健康检查 + deployment 同步周期；IDE 重启后最多等一个周期自动重建注册 |
 
 ## 行为与恢复
 
 - 插件启动**不探测、不连接**；接入由 `/open-in-ide` 触发
-- 已接入项目在请求驱动下自愈：`context` 路径后台重连，`prompt` 路径最多同步等 6 秒（这样本次请求就能带上工具）
+- 连接状态由「插件直连观测到的服务代次 + 已注册绑定」推导，不单信 OpenCode 的 `connected` 状态
+- 已接入项目自愈：`prompt` 路径最多同步等约 6 秒（本次请求就带工具），`context` 路径后台重建，工具调用报连接类错误时立刻重连
+- 连上后每 10 秒做一轮健康检查 + deployment/hosts 同步；IDE 重启后的 404 重建会推进服务代次，检测到后自动拆旧注册重建
 - `busy` 只退避探测，绝不拉起；`down` / `no-project` 才允许拉起，自动路径用 `open -g`
 - `OPENCODE_IDEA_LOG=/tmp/opencode-idea.log` 可把 `ide.setup` / `ide.probe` / `ide.launch` 追加到文件
 

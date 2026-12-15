@@ -25,6 +25,8 @@ import { createServer } from 'node:http';
 export function startFakeIde(port = 0) {
   return new Promise((resolve) => {
     let streamRequests = 0;
+    let sessionCounter = 0;
+    const validSessions = new Set();
     const openProjects = new Set();
     // 按工具名给不同的 text 结果；没登记的走默认的模块清单。`get_project_env` 这类
     // 有自己输出契约的工具靠它返回真实形状。
@@ -35,7 +37,10 @@ export function startFakeIde(port = 0) {
     /** 应答一次请求。单独抽出来只为了能延迟调用。 */
     const respond = (message, req, res) => {
       if (message.method === 'initialize') {
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'fake-session' });
+        sessionCounter += 1;
+        const sessionId = `fake-session-${sessionCounter}`;
+        validSessions.add(sessionId);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': sessionId });
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',
@@ -46,6 +51,11 @@ export function startFakeIde(port = 0) {
         return;
       }
       if (message.method === 'tools/call') {
+        const session = req.headers['mcp-session-id'];
+        if (session !== undefined && !validSessions.has(session)) {
+          res.writeHead(404).end();
+          return;
+        }
         const project = req.headers['ij_mcp_server_project_path'];
         if (!project || !openProjects.has(project)) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -129,6 +139,10 @@ export function startFakeIde(port = 0) {
         server,
         port: server.address().port,
         streamRequests: () => streamRequests,
+        /** 模拟 IDE 重启：旧 MCP session 全部失效，后续 tools/call 会收到 404。 */
+        revokeSessions: () => {
+          validSessions.clear();
+        },
         /** Mark a project path as open in this fake IDE (a string path, or `false`). */
         setProjectOpen: (path, open = true) => {
           if (typeof path === 'string' && open) openProjects.add(path);
