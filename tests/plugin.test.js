@@ -462,13 +462,11 @@ describe('plugin setup', () => {
     expect(state.commands.has('run-docker-manager')).toBe(true);
     expect(state.commands.has('workflow')).toBe(true);
     expect(state.commands.has('workflow-manager')).toBe(true);
-    expect(state.commands.has('plan-list')).toBe(true);
-    expect(state.commands.has('plan-delete')).toBe(true);
-    expect(state.commands.has('plan-choose')).toBe(true);
     // The skills are static knowledge and go in as soon as the plugin loads.
     expect([...state.skills.keys()].sort()).toEqual([
       'plan-add',
       'plan-edit',
+      'plan-manage',
       'plan-tidy',
       'remote-file-manager',
       'run-config-manager',
@@ -1330,7 +1328,7 @@ describe('plugin setup', () => {
     const { ctx, state } = fakeCtx({ ports: [fake.port], toolRefreshTimeoutMs: 100 });
     const cleanup = await plugin.setup(ctx);
     const registered = [...state.skills.keys()].sort();
-    expect(registered).toEqual(['plan-add', 'plan-edit', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager']);
+    expect(registered).toEqual(['plan-add', 'plan-edit', 'plan-manage', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager']);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
     expect([...state.skills.keys()].sort()).toEqual(registered);
@@ -1950,85 +1948,6 @@ describe('hosts.json 自动对账', () => {
     } finally {
       await cleanup();
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('plan 命令', () => {
-  it('plan-delete / plan-choose 把用户指定原样注入提示词', async () => {
-    const { ctx, state } = fakeCtx({});
-    const cleanup = await plugin.setup(ctx);
-
-    await state.commands.get('plan-delete').execute({
-      sessionID: 's1',
-      prompt: { text: 'data-hub-ontology' },
-      delivery: 'steer',
-    });
-    await state.commands.get('plan-choose').execute({
-      sessionID: 's1',
-      prompt: { text: 'data-hub-data-pipeline' },
-      delivery: 'steer',
-    });
-
-    expect(state.prompts).toHaveLength(2);
-    expect(state.prompts[0].text).toContain('data-hub-ontology');
-    expect(state.prompts[0].metadata.displayText).toContain('data-hub-ontology');
-    expect(state.prompts[1].text).toContain('data-hub-data-pipeline');
-    expect(state.prompts[1].metadata.displayText).toContain('data-hub-data-pipeline');
-    await cleanup();
-  });
-
-  it('plan-list 没有 synthetic 时退回 user 提示词带上表格', async () => {
-    const home = mkdtempSync(path.join(tmpdir(), 'plan-home-'));
-    const oldHome = process.env.HOME;
-    process.env.HOME = home;
-    try {
-      mkdirSync(path.join(home, '.opencode', 'plan'), { recursive: true });
-      writeFileSync(path.join(home, '.opencode', 'plan', 'fallback.md'), '# Fallback Plan\n');
-      const { ctx, state } = fakeCtx({});
-      const cleanup = await plugin.setup(ctx);
-
-      await state.commands.get('plan-list').execute({
-        sessionID: 's1',
-        prompt: { text: '' },
-        delivery: 'steer',
-      });
-
-      expect(state.synthetics).toHaveLength(0);
-      expect(state.prompts).toHaveLength(1);
-      expect(state.prompts[0].text).toContain('[fallback.md](file://');
-      expect(state.prompts[0].text).toContain('Fallback Plan');
-      await cleanup();
-    } finally {
-      process.env.HOME = oldHome;
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it('plan-list 直接生成表格并通过 synthetic 上屏，不调模型', async () => {
-    const home = mkdtempSync(path.join(tmpdir(), 'plan-home-'));
-    const oldHome = process.env.HOME;
-    process.env.HOME = home;
-    try {
-      mkdirSync(path.join(home, '.opencode', 'plan'), { recursive: true });
-      writeFileSync(path.join(home, '.opencode', 'plan', 'demo.md'), '# Demo Plan\nbody\n');
-      const { ctx, state } = fakeCtx({ syntheticFeedback: true });
-      const cleanup = await plugin.setup(ctx);
-
-      await state.commands.get('plan-list').execute({
-        sessionID: 's1',
-        prompt: { text: '' },
-        delivery: 'steer',
-      });
-
-      expect(state.prompts).toHaveLength(0);
-      expect(state.synthetics).toHaveLength(1);
-      expect(state.synthetics[0].text).toContain('[demo.md](file://');
-      expect(state.synthetics[0].text).toContain('Demo Plan');
-      await cleanup();
-    } finally {
-      process.env.HOME = oldHome;
-      rmSync(home, { recursive: true, force: true });
     }
   });
 });

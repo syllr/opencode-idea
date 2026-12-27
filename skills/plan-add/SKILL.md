@@ -20,4 +20,4 @@ description: "在 ~/.opencode/plan 下新建 plan 时使用。按通用原则和
 2. 文件名用小写英文加连字符的 slug，比如 `data-hub-cleanup.md`，不和已有文件冲突
 3. 第一行一级标题 `# ...`
 4. 写入前先把文件名和完整内容给用户看，确认后再写入
-5. 只新建这一份 plan，不改目录里已有的其他 plan
+5. 本次只负责新建这一份 plan；如果内容重叠或包含多个独立目标，按 `plan-tidy` 的流程确认后再处理，已有 plan 的修改由 `plan-tidy` 落盘

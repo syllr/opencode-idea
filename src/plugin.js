@@ -81,13 +81,7 @@ import {
     serializeMark,
 } from './ide-projects.js';
 import {readSkills} from './skill/loader.js';
-import {
-    appendPlanGuidance,
-    formatPlanList,
-    planChoosePrompt,
-    planDeletePrompt,
-    planDirectory,
-} from './plan.js';
+import {appendPlanGuidance, planDirectory} from './plan.js';
 import {logEvent} from './log.js';
 import {
     createRemoteToolset,
@@ -2315,57 +2309,6 @@ export default {
                     build: workflowManagerPrompt,
                     display: WORKFLOW_MANAGER_DISPLAY,
                     description: 'workflow 管理：增 / 删 / 改 workflow-* skill',
-                });
-
-                // plan 列表是确定性的，插件直接算好表格投进会话，不经过模型判断。
-                editor.add({
-                    name: 'plan-list',
-                    description: '列出 ~/.opencode/plan 下的所有 plan',
-                    execute: async (input) => {
-                        const table = formatPlanList(planDir);
-                        if (typeof ctx.session?.synthetic === 'function') {
-                            try {
-                                await ctx.session.synthetic({
-                                    sessionID: input.sessionID,
-                                    text: table,
-                                    description: table,
-                                    metadata: {displayText: table},
-                                    resume: false,
-                                });
-                                return;
-                            } catch {
-                                // 落到下面的 user 消息
-                            }
-                        }
-                        if (typeof ctx.session?.prompt !== 'function') return;
-                        try {
-                            await ctx.session.prompt({
-                                ...input.prompt,
-                                sessionID: input.sessionID,
-                                text: `以下为 ${planDir} 下的 plan 列表，请直接展示给用户（保持 Markdown 表格原样，不要增减内容）：\n\n${table}`,
-                                metadata: {displayText: 'Plan 列表', comments: []},
-                                delivery: input.delivery,
-                            });
-                        } catch {
-                            // 投递失败不该把命令本身变成错误
-                        }
-                    },
-                });
-                addPromptCommand({
-                    name: 'plan-delete',
-                    label: '删除 Plan',
-                    needsIde: false,
-                    build: (request) => planDeletePrompt(request, planDir),
-                    display: '删除 Plan',
-                    description: '删除 ~/.opencode/plan 下指定的 plan（AI 匹配候选并确认后删除）',
-                });
-                addPromptCommand({
-                    name: 'plan-choose',
-                    label: '选择当前 Plan',
-                    needsIde: false,
-                    build: (request) => planChoosePrompt(request, planDir),
-                    display: '选择当前 Plan',
-                    description: '选一份 plan 作为当前对话的依据',
                 });
 
                 // 纯文件同步：和部署分开，避免把文件同步当成部署。

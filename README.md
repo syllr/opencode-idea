@@ -61,9 +61,6 @@ V2 解析目录插件时找 `<dir>/index.*`（仓库根的 `index.js` 负责转�
 | `/run-docker-manager` | docker 配置的增 / 删 / 改（加载 `run-config-manager`） |
 | `/workflow` | 列出 / 执行 `workflow-*` skill |
 | `/workflow-manager` | 增 / 删 / 改 `workflow-*` skill |
-| `/plan-list` | 直接生成 `~/.opencode/plan` 下的 plan 表格 |
-| `/plan-delete` | 提示词命令：AI 匹配候选、确认后删除指定 plan |
-| `/plan-choose` | 提示词命令：选一份 plan 作为后续对话依据 |
 
 ### `/open-in-ide` 的判定
 
@@ -207,6 +204,7 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | `plan-add` | 在 `~/.opencode/plan` 下新建 plan（只留最新有效内容、写前确认） |
 | `plan-edit` | 修改 `~/.opencode/plan` 下已有 plan（最新结论覆盖旧内容、去掉已完成与历史） |
 | `plan-tidy` | 整理 `~/.opencode/plan`：大 plan 拆分、重叠 plan 合并、完成后收尾 |
+| `plan-manage` | 查看 / 选择 / 删除 `~/.opencode/plan` 下的 plan |
 
 `workflow-*` 的 description 前缀标注触发档位：`[AI 可触发]` / `[需授权]` / `[仅用户]`。
 `/workflow` 按档位决定能不能执行：`仅用户` 只说明步骤，`需授权` 先拿授权，`AI 可触发` 直接跑。

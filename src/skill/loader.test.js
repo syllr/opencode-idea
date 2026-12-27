@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parseSkillFrontmatter, readAutoinvoke, readSkill, readSkills, SKILL_FILE_NAME } from './loader.js';
 
-const SKILL_IDS = ['plan-add', 'plan-edit', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager'];
+const SKILL_IDS = ['plan-add', 'plan-edit', 'plan-manage', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager'];
 
 describe('shipped skills', () => {
   it('loads every skill directory into a Skill.Info-shaped definition', () => {
