@@ -1,4 +1,4 @@
-// SSH 执行：一次调用 = 一条连接 + 一条命令。
+// SSH 执行：同一个 server 复用一条连接（空闲 60s 关闭），每条命令开一个 exec channel。
 //
 // 刻意**不做持久 shell**：没有交互式会话就没有提示符解析、没有输出边界猜测、没有
 // 会话生命周期管理。代价是 `cd` / `export` 不跨命令保留 —— 需要目录就传
@@ -140,6 +140,9 @@ export const POOL_IDLE_MS = 60_000;
 /** `username@host:port` → { conn, refs, idleTimer }。 */
 const pooledConnections = new Map();
 
+/** 正在建立的连接：并发的 acquire 共享同一次 connect，避免建两条后互相覆盖。 */
+const connecting = new Map();
+
 /** @param {import('./hosts.js').RemoteServer} server */
 function poolKey(server) {
     return `${server.username}@${server.host}:${server.port}`;
@@ -159,26 +162,40 @@ function poolKey(server) {
  */
 export async function acquireConnection(server, connectImpl = connect) {
     const key = poolKey(server);
-    const existing = pooledConnections.get(key);
-    if (existing) {
-        if (existing.idleTimer) {
-            clearTimeout(existing.idleTimer);
-            existing.idleTimer = undefined;
+    for (;;) {
+        const existing = pooledConnections.get(key);
+        if (existing) {
+            if (existing.idleTimer) {
+                clearTimeout(existing.idleTimer);
+                existing.idleTimer = undefined;
+            }
+            existing.refs += 1;
+            return leaseOf(key, existing);
         }
-        existing.refs += 1;
-        return leaseOf(key, existing);
-    }
 
-    const conn = await connectImpl(server);
-    const entry = {conn, refs: 1, idleTimer: undefined};
-    pooledConnections.set(key, entry);
-    // 连接自己结束时从池里摘掉，下一次 acquire 会重连。
-    for (const event of ['close', 'end', 'error']) {
-        conn.on(event, () => {
-            if (pooledConnections.get(key) === entry) pooledConnections.delete(key);
-        });
+        const pending = connecting.get(key);
+        if (pending) {
+            await pending;
+            continue;
+        }
+
+        const run = (async () => connectImpl(server))();
+        connecting.set(key, run);
+        try {
+            const conn = await run;
+            const entry = {conn, refs: 1, idleTimer: undefined};
+            pooledConnections.set(key, entry);
+            // 连接自己结束时从池里摘掉，下一次 acquire 会重连。
+            for (const event of ['close', 'end', 'error']) {
+                conn.on(event, () => {
+                    if (pooledConnections.get(key) === entry) pooledConnections.delete(key);
+                });
+            }
+            return leaseOf(key, entry);
+        } finally {
+            if (connecting.get(key) === run) connecting.delete(key);
+        }
     }
-    return leaseOf(key, entry);
 }
 
 /**

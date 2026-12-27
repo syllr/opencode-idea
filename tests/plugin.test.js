@@ -1,6 +1,6 @@
 // Integration tests for the plugin entry.
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,6 +32,7 @@ vi.mock('../src/ide-launcher.js', async (importOriginal) => {
 
 import plugin, { ideFeedback, ideServersFromResult, needsCommandPathPrelude, projectEnvFromResult, sameProjectPath } from '../src/plugin.js';
 import { IDE_PORTS, MARK_VERSION } from '../src/ide-projects.js';
+import { appendPlanGuidance, planDirectory } from '../src/plan.js';
 import { startFakeIde } from './helpers/fake-ide.js';
 
 /** 端口是硬编码的固定值；测试会把 `IDE_PORTS` 指到假端口，用完必须还原。 */
@@ -182,6 +183,15 @@ function fakeCtx(options = {}) {
     toolDefinitions: {},
     commands: new Map(),
     skills: new Map(),
+    agents: {
+      plan: {
+        id: 'plan',
+        instructions: {
+          selected: 'You are in Plan mode.',
+          unselected: 'You are no longer the Plan agent.',
+        },
+      },
+    },
     prompts: [],
     /** `session.synthetic` 收到的通知（不上屏到模型的那条通道）。 */
     synthetics: [],
@@ -279,6 +289,17 @@ function fakeCtx(options = {}) {
               for (const id of added) state.skills.delete(id);
             },
           };
+        },
+      },
+      agent: {
+        transform: async (callback) => {
+          callback({
+            update: (id, update) => {
+              const agent = state.agents[id];
+              if (agent) update(agent);
+            },
+          });
+          return { dispose: () => {} };
         },
       },
       session: {
@@ -441,12 +462,23 @@ describe('plugin setup', () => {
     expect(state.commands.has('run-docker-manager')).toBe(true);
     expect(state.commands.has('workflow')).toBe(true);
     expect(state.commands.has('workflow-manager')).toBe(true);
+    expect(state.commands.has('plan-list')).toBe(true);
+    expect(state.commands.has('plan-delete')).toBe(true);
+    expect(state.commands.has('plan-choose')).toBe(true);
     // The skills are static knowledge and go in as soon as the plugin loads.
     expect([...state.skills.keys()].sort()).toEqual([
+      'plan-add',
+      'plan-edit',
+      'plan-tidy',
       'remote-file-manager',
       'run-config-manager',
       'workflow-manager',
     ]);
+    // Plan mode keeps its native instructions and gets guidance appended once.
+    expect(state.agents.plan.instructions.selected.startsWith('You are in Plan mode.')).toBe(true);
+    expect(state.agents.plan.instructions.selected).not.toBe('You are in Plan mode.');
+    expect(appendPlanGuidance(state.agents.plan, planDirectory())).toBe(false);
+    expect(state.agents.plan.instructions.unselected).toBe('You are no longer the Plan agent.');
 
     // Never marked, so no per-request prompt may mention IDEA. Nothing probes,
     // ever: the plugin only reacts to the request it sees.
@@ -1298,7 +1330,7 @@ describe('plugin setup', () => {
     const { ctx, state } = fakeCtx({ ports: [fake.port], toolRefreshTimeoutMs: 100 });
     const cleanup = await plugin.setup(ctx);
     const registered = [...state.skills.keys()].sort();
-    expect(registered).toEqual(['remote-file-manager', 'run-config-manager', 'workflow-manager']);
+    expect(registered).toEqual(['plan-add', 'plan-edit', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager']);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
     expect([...state.skills.keys()].sort()).toEqual(registered);
@@ -1770,4 +1802,233 @@ describe('远程命令', () => {
     await cleanup();
   });
 
+});
+
+describe('hosts.json 自动对账', () => {
+  it('接入后写回 IDE 连接字段并把 deployment 推到 IDE', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hosts-sync-'));
+    const hostsFile = path.join(dir, '.opencode', 'remote-shell', 'hosts.json');
+    mkdirSync(path.dirname(hostsFile), { recursive: true });
+    writeFileSync(hostsFile, JSON.stringify({
+      hosts: {
+        dev: {
+          host: 'old-host',
+          username: 'u',
+          deployments: [{ name: 'app', localPath: 'apps/app', deployPath: '/srv/app' }],
+        },
+      },
+    }));
+
+    const fake = await startFakeIde();
+    fake.setProjectOpen(dir, true);
+    running = fake.server;
+    fake.setToolResult('get_project_context', JSON.stringify({
+      PATH: '',
+      variables: {},
+      servers: [{ name: 'dev', host: '10.0.0.1', port: 22, username: 'u', authType: 'PASSWORD', password: 'p' }],
+      deployments: [],
+      problems: [],
+    }));
+    fake.setToolResult('sync_deployments', JSON.stringify({
+      created: ['app'], updated: [], unchanged: [], orphaned: [],
+    }));
+    const { ctx, state } = fakeCtx({ directory: dir, ports: [fake.port], toolRefreshTimeoutMs: 100 });
+    const cleanup = await plugin.setup(ctx);
+    try {
+      await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
+
+      await waitFor(() => {
+        try {
+          return JSON.parse(readFileSync(hostsFile, 'utf8')).hosts.dev.host === '10.0.0.1';
+        } catch {
+          return false;
+        }
+      });
+      const synced = 'app  apps/app ↔ /srv/app  [已同步到 IDE（created）]';
+      let listed = { content: '' };
+      for (let attempt = 0; attempt < 100 && !listed.content.includes(synced); attempt += 1) {
+        listed = await state.registeredTools.remote_list_servers.execute({});
+        if (!listed.content.includes(synced)) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+      expect(listed.content).toContain('- dev  10.0.0.1:22  u  [IDE]  PASSWORD');
+      expect(listed.content).toContain(synced);
+    } finally {
+      await cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('未接入 IDE 的项目改 hosts.json 不会报对账失败', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hosts-unconfigured-'));
+    const hostsFile = path.join(dir, '.opencode', 'remote-shell', 'hosts.json');
+    mkdirSync(path.dirname(hostsFile), { recursive: true });
+    writeFileSync(hostsFile, JSON.stringify({
+      hosts: { dev: { host: '10.0.0.1', username: 'u', deployments: [] } },
+    }));
+
+    const { ctx, state } = fakeCtx({ directory: dir });
+    const cleanup = await plugin.setup(ctx);
+    try {
+      writeFileSync(hostsFile, JSON.stringify({
+        hosts: {
+          dev: {
+            host: '10.0.0.1',
+            username: 'u',
+            deployments: [{ name: 'app', localPath: 'apps/app', deployPath: '/srv/app' }],
+          },
+        },
+      }));
+      await state.toolHooks['execute.after']({ tool: 'shell', status: 'completed' });
+
+      const listed = await state.registeredTools.remote_list_servers.execute({});
+      expect(listed.content).toContain('    app  apps/app ↔ /srv/app  [待对账]');
+      expect(listed.content).not.toContain('对账到 IDE 时失败');
+    } finally {
+      await cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('已接入项目在 IDE 不可达时把 hosts.json 改动只记日志，不冒充配置告警', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hosts-ide-down-'));
+    const hostsFile = path.join(dir, '.opencode', 'remote-shell', 'hosts.json');
+    mkdirSync(path.dirname(hostsFile), { recursive: true });
+    writeFileSync(hostsFile, JSON.stringify({ hosts: {} }));
+
+    let hits = 0;
+    const failServer = createServer((req, res) => {
+      hits += 1;
+      res.writeHead(500).end();
+    });
+    await new Promise((resolve) => failServer.listen(0, '127.0.0.1', resolve));
+    running = failServer;
+    const { ctx, state } = fakeCtx({ directory: dir, ports: [failServer.address().port] });
+    state.storage.set(`project/${dir}`, ideConfig());
+    const cleanup = await plugin.setup(ctx);
+    try {
+      writeFileSync(hostsFile, JSON.stringify({
+        hosts: { dev: { host: '10.0.0.1', username: 'u', deployments: [] } },
+      }));
+      await state.toolHooks['execute.after']({ tool: 'shell', status: 'completed' });
+      await waitFor(() => hits > 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const listed = await state.registeredTools.remote_list_servers.execute({});
+      expect(listed.content).not.toContain('对账到 IDE 时失败');
+    } finally {
+      await cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('已接入项目遇到坏 hosts.json 时在列表上给出配置告警', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'hosts-broken-'));
+    const hostsFile = path.join(dir, '.opencode', 'remote-shell', 'hosts.json');
+    mkdirSync(path.dirname(hostsFile), { recursive: true });
+    writeFileSync(hostsFile, JSON.stringify({ hosts: {} }));
+
+    const fake = await startFakeIde();
+    fake.setProjectOpen(dir, true);
+    running = fake.server;
+    const { ctx, state } = fakeCtx({ directory: dir, ports: [fake.port] });
+    state.storage.set(`project/${dir}`, ideConfig());
+    const cleanup = await plugin.setup(ctx);
+    try {
+      writeFileSync(hostsFile, '{not json');
+      await state.toolHooks['execute.after']({ tool: 'shell', status: 'completed' });
+      let listed = { content: '' };
+      for (let attempt = 0; attempt < 100 && !listed.content.includes('对账到 IDE 时失败'); attempt += 1) {
+        listed = await state.registeredTools.remote_list_servers.execute({});
+        if (!listed.content.includes('对账到 IDE 时失败')) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      }
+      expect(listed.content).toContain('对账到 IDE 时失败');
+      expect(listed.content).toContain('不是合法 JSON');
+    } finally {
+      await cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('plan 命令', () => {
+  it('plan-delete / plan-choose 把用户指定原样注入提示词', async () => {
+    const { ctx, state } = fakeCtx({});
+    const cleanup = await plugin.setup(ctx);
+
+    await state.commands.get('plan-delete').execute({
+      sessionID: 's1',
+      prompt: { text: 'data-hub-ontology' },
+      delivery: 'steer',
+    });
+    await state.commands.get('plan-choose').execute({
+      sessionID: 's1',
+      prompt: { text: 'data-hub-data-pipeline' },
+      delivery: 'steer',
+    });
+
+    expect(state.prompts).toHaveLength(2);
+    expect(state.prompts[0].text).toContain('data-hub-ontology');
+    expect(state.prompts[0].metadata.displayText).toContain('data-hub-ontology');
+    expect(state.prompts[1].text).toContain('data-hub-data-pipeline');
+    expect(state.prompts[1].metadata.displayText).toContain('data-hub-data-pipeline');
+    await cleanup();
+  });
+
+  it('plan-list 没有 synthetic 时退回 user 提示词带上表格', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'plan-home-'));
+    const oldHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      mkdirSync(path.join(home, '.opencode', 'plan'), { recursive: true });
+      writeFileSync(path.join(home, '.opencode', 'plan', 'fallback.md'), '# Fallback Plan\n');
+      const { ctx, state } = fakeCtx({});
+      const cleanup = await plugin.setup(ctx);
+
+      await state.commands.get('plan-list').execute({
+        sessionID: 's1',
+        prompt: { text: '' },
+        delivery: 'steer',
+      });
+
+      expect(state.synthetics).toHaveLength(0);
+      expect(state.prompts).toHaveLength(1);
+      expect(state.prompts[0].text).toContain('[fallback.md](file://');
+      expect(state.prompts[0].text).toContain('Fallback Plan');
+      await cleanup();
+    } finally {
+      process.env.HOME = oldHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('plan-list 直接生成表格并通过 synthetic 上屏，不调模型', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'plan-home-'));
+    const oldHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      mkdirSync(path.join(home, '.opencode', 'plan'), { recursive: true });
+      writeFileSync(path.join(home, '.opencode', 'plan', 'demo.md'), '# Demo Plan\nbody\n');
+      const { ctx, state } = fakeCtx({ syntheticFeedback: true });
+      const cleanup = await plugin.setup(ctx);
+
+      await state.commands.get('plan-list').execute({
+        sessionID: 's1',
+        prompt: { text: '' },
+        delivery: 'steer',
+      });
+
+      expect(state.prompts).toHaveLength(0);
+      expect(state.synthetics).toHaveLength(1);
+      expect(state.synthetics[0].text).toContain('[demo.md](file://');
+      expect(state.synthetics[0].text).toContain('Demo Plan');
+      await cleanup();
+    } finally {
+      process.env.HOME = oldHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

@@ -20,10 +20,43 @@ const displayWidth = (text) =>
 const isTableRow = (line) => /^\s*\|.*\|\s*$/.test(line);
 const isSeparatorRow = (line) => /^\s*\|[\s\-:|]+\|\s*$/.test(line);
 
+/**
+ * 按未转义的 `|` 拆单元格：`\|` 是单元格内容，不是分隔符。
+ *
+ * @param {string} line
+ * @returns {string[]}
+ */
 const splitCells = (line) => {
   const trimmed = line.trim();
   const inner = trimmed.slice(1, trimmed.length - 1);
-  return inner.split('|').map((cell) => cell.trim());
+  /** @type {string[]} */
+  const cells = [];
+  let current = '';
+  for (let index = 0; index < inner.length; index += 1) {
+    const ch = inner[index];
+    if (ch === '\\') {
+      let end = index;
+      while (inner[end] === '\\') end += 1;
+      const backslashes = inner.slice(index, end);
+      // 奇数个反斜杠才转义后面的 `|`；偶数个是字面反斜杠，`|` 仍是列分隔符。
+      if (inner[end] === '|' && backslashes.length % 2 === 1) {
+        current += `${backslashes}|`;
+        index = end;
+        continue;
+      }
+      current += backslashes;
+      index = end - 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
 };
 
 const buildRow = (contents, widths) =>

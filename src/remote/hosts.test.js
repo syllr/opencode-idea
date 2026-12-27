@@ -10,13 +10,9 @@ import {
     assertDeploymentLocalPath,
     assertExcludePatterns,
     collectDeployments,
-    deploymentNotFoundText,
     findServer,
-    isExcluded,
     normalizeDeployPath,
-    resolveLocalPath,
     mergeServers,
-    readHostsFile,
     readHostsFileReport,
     serverNotFoundText,
 } from './hosts.js';
@@ -120,7 +116,7 @@ describe('项目级路径规范', () => {
                 },
             },
         }));
-        const [server] = readHostsFile(path, 'project');
+        const [server] = readHostsFileReport(path, 'project').servers;
         expect(server.deployments[0].deployPath).toBe('/C:/srv/app');
     });
 });
@@ -158,13 +154,13 @@ describe('serverNotFoundText', () => {
     });
 });
 
-describe('readHostsFile', () => {
+describe('readHostsFileReport', () => {
     it('读 hosts 并标来源', () => {
         const path = join(workDir, 'good.json');
         writeFileSync(path, JSON.stringify({
             hosts: {dev: {host: '10.0.0.1', port: 2222, username: 'root', password: 'p'}},
         }));
-        const servers = readHostsFile(path, 'project');
+        const servers = readHostsFileReport(path, 'project').servers;
         expect(servers).toEqual([
             {
                 name: 'dev',
@@ -181,15 +177,15 @@ describe('readHostsFile', () => {
 
     it('文件不存在 / JSON 坏 / 缺 host 时返回空数组，不抛', () => {
         const missing = join(workDir, 'missing.json');
-        expect(readHostsFile(missing, 'global')).toEqual([]);
+        expect(readHostsFileReport(missing, 'global').servers).toEqual([]);
 
         const broken = join(workDir, 'broken.json');
         writeFileSync(broken, '{not json');
-        expect(readHostsFile(broken, 'global')).toEqual([]);
+        expect(readHostsFileReport(broken, 'global').servers).toEqual([]);
 
         const noHost = join(workDir, 'no-host.json');
         writeFileSync(noHost, JSON.stringify({hosts: {bad: {username: 'u'}}}));
-        expect(readHostsFile(noHost, 'global')).toEqual([]);
+        expect(readHostsFileReport(noHost, 'global').servers).toEqual([]);
     });
 });
 
@@ -208,7 +204,7 @@ describe('deployments', () => {
                 },
             },
         }));
-        expect(readHostsFile(path, 'project')[0].deployments).toEqual([
+        expect(readHostsFileReport(path, 'project').servers[0].deployments).toEqual([
             {name: 'app', localPath: 'local/app', deployPath: '/srv/app', source: 'project'},
         ]);
     });
@@ -221,11 +217,6 @@ describe('deployments', () => {
         const deployments = collectDeployments(servers);
         expect(deployments.map((entry) => `${entry.name}:${entry.server.name}`)).toEqual(['x:a', 'y:b']);
     });
-
-    it('找不到 deployment 时列出全部候选', () => {
-        const deployments = [{name: 'app', localPath: '/l', deployPath: '/r', server: server('a', 'h', 'ide')}];
-        expect(deploymentNotFoundText(deployments, 'api')).toContain('app  /l ↔ a:/r');
-    });
 });
 
 describe('只补 mapping 的条目', () => {
@@ -234,7 +225,7 @@ describe('只补 mapping 的条目', () => {
         writeFileSync(path, JSON.stringify({
             hosts: {mbp: {deployments: [{name: 'app', localPath: 'app', deployPath: '/r'}]}},
         }));
-        const servers = readHostsFile(path, 'project');
+        const servers = readHostsFileReport(path, 'project').servers;
         expect(servers).toHaveLength(1);
         expect(servers[0].host).toBeUndefined();
         expect(servers[0].deployments).toHaveLength(1);
@@ -256,7 +247,7 @@ describe('exclude', () => {
                 },
             },
         }));
-        const servers = readHostsFile(path, 'project');
+        const servers = readHostsFileReport(path, 'project').servers;
         expect(servers[0].exclude).toEqual(['node_modules']);
         expect(collectDeployments(servers)[0].exclude).toEqual(['node_modules', 'target']);
     });
@@ -287,12 +278,6 @@ describe('exclude', () => {
         expect(report.error).toContain('是一个目录');
     });
 
-    it('isExcluded 把尾斜杠 / 点斜杠归一后再匹配', () => {
-        expect(isExcluded('a/b', ['a/'])).toBe(true);
-        expect(isExcluded('a/b', ['./a'])).toBe(true);
-        expect(isExcluded('a', ['a/'])).toBe(true);
-        expect(isExcluded('a//b', ['a'])).toBe(true);
-    });
 
     it('normalizeDeployPath 去掉 . 段与重复斜杠', () => {
         expect(normalizeDeployPath('/srv//app//')).toBe('/srv/app');
@@ -302,13 +287,6 @@ describe('exclude', () => {
         expect(normalizeDeployPath('//server/share')).toBe('//server/share');
     });
 
-    it('isExcluded 按路径前缀匹配', () => {
-        expect(isExcluded('node_modules', ['node_modules'])).toBe(true);
-        expect(isExcluded('node_modules/a/b.js', ['node_modules'])).toBe(true);
-        expect(isExcluded('node_modules2/a.js', ['node_modules'])).toBe(false);
-        expect(isExcluded('logs/app.log', ['logs/app.log'])).toBe(true);
-        expect(isExcluded('logs/app.log.1', ['logs/app.log'])).toBe(false);
-    });
 
     it('含通配符的配置报错，而不是静默不生效', () => {
         expect(() => assertExcludePatterns(['logs/*.log'])).toThrow('不支持通配符');
@@ -324,10 +302,6 @@ describe('exclude', () => {
         expect(() => assertDeploymentLocalPath('global', {name: 'app', localPath: '/abs/app'})).not.toThrow();
     });
 
-    it('项目级相对路径按项目根解析', () => {
-        expect(resolveLocalPath('/repo', 'references/app')).toBe('/repo/references/app');
-        expect(resolveLocalPath('/repo', '/abs/app')).toBe('/abs/app');
-    });
 });
 
 describe('server 级 dockerCommand', () => {
@@ -343,7 +317,7 @@ describe('server 级 dockerCommand', () => {
             },
         }));
 
-        const server = readHostsFile(path, 'project')[0];
+        const server = readHostsFileReport(path, 'project').servers[0];
         expect(server.dockerCommand).toBe('/opt/homebrew/bin/docker');
     });
 });

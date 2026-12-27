@@ -81,6 +81,13 @@ import {
     serializeMark,
 } from './ide-projects.js';
 import {readSkills} from './skill/loader.js';
+import {
+    appendPlanGuidance,
+    formatPlanList,
+    planChoosePrompt,
+    planDeletePrompt,
+    planDirectory,
+} from './plan.js';
 import {logEvent} from './log.js';
 import {
     createRemoteToolset,
@@ -770,8 +777,20 @@ export default {
      *       content: string,
      *     }) => void }) => void) => Promise<{ dispose: () => Promise<void> | void }>,
      *   },
+     *   agent?: {
+     *     transform: (cb: (editor: { update: (id: string, update: (agent: {
+     *       instructions?: { selected?: string, unselected?: string },
+     *     }) => void) => void }) => void) => Promise<{ dispose: () => Promise<void> | void }>,
+     *   },
      *   session?: {
      *     prompt: (input: { sessionID: string, text: string, delivery: unknown }) => Promise<unknown>,
+     *     synthetic?: (input: {
+     *       sessionID: string,
+     *       text: string,
+     *       description?: string,
+     *       metadata?: unknown,
+     *       resume?: boolean,
+     *     }) => Promise<unknown>,
      *     hook: (name: string, cb: (event: {
      *       sessionID?: string,
      *       agent?: string,
@@ -871,7 +890,10 @@ export default {
         let commandRegistration;
         /** @type {{ dispose: () => Promise<void> | void } | undefined} */
         let skillRegistration;
+        /** @type {{ dispose: () => Promise<void> | void } | undefined} */
+        let agentRegistration;
         let disposed = false;
+        const planDir = planDirectory();
 
         // IDE 直连侧最近一次观测到的健康快照：{ state, port, projectPath, generation, at }。
         // generation 是 mcp/idea.js 的 MCP 服务代次，IDE 重启导致 404 重建时增长。
@@ -1458,6 +1480,9 @@ export default {
         };
 
         let lastHostsFingerprint = hostsFingerprint();
+        /** 最近一次临时失败（IDE 不可达等）：只写日志，不冒充 hosts.json 的配置告警。 */
+        /** @type {string | undefined} */
+        let lastHostsSyncError;
         /** @type {Promise<void> | undefined} */
         let hostsReconcile;
 
@@ -1485,22 +1510,37 @@ export default {
                         if (!outcome.ok) problems.push(`${target.server}: ${outcome.message}`);
                     }
                     const failure = problems.length > 0 ? problems.join('\n') : undefined;
-                    if (failure !== hostsReconcileFailure) {
-                        if (failure) logEvent('remote.hosts.reconcile.failed', {detail: failure.replace(/\n/g, ' | ')});
-                        else logEvent('remote.hosts.reconcile.recovered', {});
+                    if (failure) {
+                        if (failure !== hostsReconcileFailure) {
+                            logEvent('remote.hosts.reconcile.failed', {detail: failure.replace(/\n/g, ' | ')});
+                        }
+                    } else if (hostsReconcileFailure || lastHostsSyncError) {
+                        logEvent('remote.hosts.reconcile.recovered', {});
                     }
                     hostsReconcileFailure = failure;
+                    lastHostsSyncError = undefined;
                     lastHostsFingerprint = hostsFingerprint();
                     await remoteToolset.load({force: true}).catch(() => {});
                 } catch (error) {
                     // IDE 没开 / 读配置失败：记下来，下一轮再试。
                     const message = error instanceof Error ? error.message : String(error);
-                    if (message !== hostsReconcileFailure) {
-                        logEvent('remote.hosts.reconcile.failed', {detail: message});
+                    if (error instanceof HostsConfigError) {
+                        // 只有文件本身的问题才进 remote_list_servers 的 hosts.json 告警。
+                        if (message !== hostsReconcileFailure) {
+                            logEvent('remote.hosts.reconcile.failed', {detail: message});
+                        }
+                        hostsReconcileFailure = message;
+                        lastHostsSyncError = undefined;
+                        // 文件本身坏了：等用户改文件，不要每个工具调用都重读。
+                        lastHostsFingerprint = hostsFingerprint();
+                    } else {
+                        // IDE 不可达等临时错误：只记日志，不当成 hosts.json 配置错误。
+                        if (message !== lastHostsSyncError) {
+                            logEvent('remote.hosts.sync.failed', {detail: message});
+                        }
+                        lastHostsSyncError = message;
+                        lastHostsFingerprint = '';
                     }
-                    hostsReconcileFailure = message;
-                    // 文件本身坏了：等用户改文件，不要每个工具调用都重读并再造一份备份。
-                    lastHostsFingerprint = error instanceof HostsConfigError ? hostsFingerprint() : '';
                 } finally {
                     hostsReconcile = undefined;
                 }
@@ -1517,6 +1557,8 @@ export default {
          * 失败**不弹窗**，但必须留痕：写日志 + 把原因挂到 `remote_list_servers` 的输出上。
          */
         const reconcileHostsIfChanged = () => {
+            // 没接入 IDE 的项目只把 hosts.json 给 remote_* 用，不需要也没法对账到 IDE。
+            if (!config) return undefined;
             const current = hostsFingerprint();
             if (current === '' || current === lastHostsFingerprint) return undefined;
             lastHostsFingerprint = current;
@@ -2028,6 +2070,20 @@ export default {
         };
         await registerSkills();
 
+        // 切到 Plan 时才多这一句：原生 plan 提示词已经管了编辑限制，这里只提醒用三个 plan skill。
+        // 只是增强：注册失败或没有 plan agent 时不影响插件其他能力。
+        if (typeof ctx.agent?.transform === 'function') {
+            try {
+                agentRegistration = await ctx.agent.transform((editor) => {
+                    editor.update('plan', (agent) => {
+                        appendPlanGuidance(agent, planDir);
+                    });
+                });
+            } catch {
+                // best effort
+            }
+        }
+
         // `/open-in-ide` 接入当前项目；`/delete-in-ide` 删除配置。
         //
         // 名字带 `-ide` 而不是 `-idea`：这里说的是"接入 IDE"，与具体产品无关。
@@ -2259,6 +2315,57 @@ export default {
                     build: workflowManagerPrompt,
                     display: WORKFLOW_MANAGER_DISPLAY,
                     description: 'workflow 管理：增 / 删 / 改 workflow-* skill',
+                });
+
+                // plan 列表是确定性的，插件直接算好表格投进会话，不经过模型判断。
+                editor.add({
+                    name: 'plan-list',
+                    description: '列出 ~/.opencode/plan 下的所有 plan',
+                    execute: async (input) => {
+                        const table = formatPlanList(planDir);
+                        if (typeof ctx.session?.synthetic === 'function') {
+                            try {
+                                await ctx.session.synthetic({
+                                    sessionID: input.sessionID,
+                                    text: table,
+                                    description: table,
+                                    metadata: {displayText: table},
+                                    resume: false,
+                                });
+                                return;
+                            } catch {
+                                // 落到下面的 user 消息
+                            }
+                        }
+                        if (typeof ctx.session?.prompt !== 'function') return;
+                        try {
+                            await ctx.session.prompt({
+                                ...input.prompt,
+                                sessionID: input.sessionID,
+                                text: `以下为 ${planDir} 下的 plan 列表，请直接展示给用户（保持 Markdown 表格原样，不要增减内容）：\n\n${table}`,
+                                metadata: {displayText: 'Plan 列表', comments: []},
+                                delivery: input.delivery,
+                            });
+                        } catch {
+                            // 投递失败不该把命令本身变成错误
+                        }
+                    },
+                });
+                addPromptCommand({
+                    name: 'plan-delete',
+                    label: '删除 Plan',
+                    needsIde: false,
+                    build: (request) => planDeletePrompt(request, planDir),
+                    display: '删除 Plan',
+                    description: '删除 ~/.opencode/plan 下指定的 plan（AI 匹配候选并确认后删除）',
+                });
+                addPromptCommand({
+                    name: 'plan-choose',
+                    label: '选择当前 Plan',
+                    needsIde: false,
+                    build: (request) => planChoosePrompt(request, planDir),
+                    display: '选择当前 Plan',
+                    description: '选一份 plan 作为当前对话的依据',
                 });
 
                 // 纯文件同步：和部署分开，避免把文件同步当成部署。
@@ -2584,6 +2691,13 @@ export default {
             if (skillRegistration) {
                 try {
                     await skillRegistration.dispose();
+                } catch {
+                    // best effort
+                }
+            }
+            if (agentRegistration) {
+                try {
+                    await agentRegistration.dispose();
                 } catch {
                     // best effort
                 }

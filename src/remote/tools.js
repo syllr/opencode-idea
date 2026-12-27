@@ -414,8 +414,7 @@ async function continueRunText(toolset, runID, requestedServer = '') {
     // runID 绑定的是启动它的那台机器：显式传了另一台时直接拒绝，避免“以为在 A 上跑、其实看的是 B”。
     if (requestedServer && requestedServer !== entry.server.name) {
         return (
-            `runID "${runID}" 属于服务器 "${entry.server.name}"，不是 "${requestedServer}"。
-` +
+            `runID "${runID}" 属于服务器 "${entry.server.name}"，不是 "${requestedServer}"。` +
             '继续等待就传同一个 server（或干脆不传 server）；要换机器请重新执行命令。'
         );
     }
@@ -575,7 +574,7 @@ export async function serverListText(toolset) {
     if (hostsError) {
         lines.push('⚠ hosts.json 有内容读不出来（这一层被跳过）：');
         lines.push(hostsError);
-        lines.push('修好 JSON 后下一次工具调用会自动重新读取；不要直接覆盖，先备份。');
+        lines.push('修好 JSON 后下一次工具调用会自动重新读取。');
         lines.push('');
     }
     // hosts.json → IDE 的自动对账失败过：这不是 IDE 的问题，是那份文件本身没通过校验

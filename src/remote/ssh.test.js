@@ -53,6 +53,24 @@ describe('acquireConnection', () => {
         expect(conn.end).toHaveBeenCalledTimes(1);
     });
 
+    it('同一个 server 的并发 acquire 只建立一条连接', async () => {
+        let resolveConnect;
+        const conn = fakeConn();
+        const connectImpl = vi.fn(() => new Promise((resolve) => {
+            resolveConnect = () => resolve(conn);
+        }));
+        const first = acquireConnection(server, connectImpl);
+        const second = acquireConnection(server, connectImpl);
+        resolveConnect();
+        const [a, b] = await Promise.all([first, second]);
+
+        expect(connectImpl).toHaveBeenCalledTimes(1);
+        expect(a.conn).toBe(conn);
+        expect(b.conn).toBe(conn);
+        a.release();
+        b.release();
+    });
+
     it('连接自己关闭后不再复用，下一次重新建连', async () => {
         const firstConn = fakeConn();
         const secondConn = fakeConn();

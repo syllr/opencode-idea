@@ -36,6 +36,12 @@
 - **源码注释**：解释“为什么这样写”，不重复 README 的用法说明。
 - 行为变化时同步改对应层；不要让 README / skill / 代码各存一份会漂移的规则。
 
+## 设计约定
+
+- **项目级 `.opencode/remote-shell/hosts.json` 会写回 IDE 的 SSH 连接字段（含 `password` / `passphrase`）**：
+  这是有意设计，供 IDE 断开时 `remote_*` 仍能工作，不要改成不落盘凭据。
+  项目侧必须把 `.opencode/remote-shell/` 加入 `.gitignore`，凭据不入库。
+
 ## 发布规则
 
 发布统一走 `scripts/release.mjs`（`npm run release`），它会自动完成：递增 patch → 跳过 npm 上已存在的版本 →

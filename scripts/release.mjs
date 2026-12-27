@@ -109,15 +109,8 @@ async function waitForLatest(expected, attempts = 12, delayMs = 15_000) {
 function syncFiles(previousVersion, nextVersion) {
   const packageJson = readJson('package.json');
   const packageLock = readJson('package-lock.json');
-
-  packageJson.version = nextVersion;
-  packageLock.version = nextVersion;
-  if (packageLock.packages?.['']) packageLock.packages[''].version = nextVersion;
-
-  writeFileSync(resolve(ROOT, 'package.json'), `${JSON.stringify(packageJson, null, 2)}\n`);
-  writeFileSync(resolve(ROOT, 'package-lock.json'), `${JSON.stringify(packageLock, null, 2)}\n`);
-
-  // MCP clientInfo.version must match the package version.
+  // MCP clientInfo.version must match the package version. Validate before
+  // writing anything, so a mismatch leaves the tree untouched.
   const ideaMcpPath = resolve(ROOT, 'src/mcp/idea.js');
   const ideaMcp = readFileSync(ideaMcpPath, 'utf8');
   const updatedIdeaMcp = ideaMcp
@@ -126,8 +119,14 @@ function syncFiles(previousVersion, nextVersion) {
   if (updatedIdeaMcp === ideaMcp) {
     throw new Error("src/mcp/idea.js: no clientInfo version matched the previous version; nothing to replace");
   }
-  writeFileSync(ideaMcpPath, updatedIdeaMcp);
 
+  packageJson.version = nextVersion;
+  packageLock.version = nextVersion;
+  if (packageLock.packages?.['']) packageLock.packages[''].version = nextVersion;
+
+  writeFileSync(resolve(ROOT, 'package.json'), `${JSON.stringify(packageJson, null, 2)}\n`);
+  writeFileSync(resolve(ROOT, 'package-lock.json'), `${JSON.stringify(packageLock, null, 2)}\n`);
+  writeFileSync(ideaMcpPath, updatedIdeaMcp);
 }
 
 function assertCleanGit() {

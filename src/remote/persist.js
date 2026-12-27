@@ -9,11 +9,12 @@
 // 为什么 server 只写连接字段：hosts.json 里的 deployment / exclude 是用户维护的，
 // IDE 不提供这些信息，整条覆盖会把它们冲掉。
 
-import {copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs';
 
 import {
     assertAbsoluteDeployPath,
     assertDeploymentLocalPath,
+    assertExcludePatterns,
     isAbsoluteAnyOs,
     resolveProjectRelative,
 } from './hosts.js';
@@ -182,28 +183,20 @@ export function syncRemoteConfig({projectPath, servers}) {
     /** @type {Record<string, unknown>} */
     let document = {hosts: {}};
     if (text.trim() !== '') {
-        const backup = () => {
-            const target = `${file}.bad`;
-            copyFileSync(file, target);
-            return target;
-        };
         let parsed;
         try {
             parsed = JSON.parse(text);
         } catch (error) {
-            const target = backup();
             throw new HostsConfigError(
-                `${file} 不是合法 JSON（已备份到 ${target}，未覆盖）：` +
+                `${file} 不是合法 JSON（未覆盖）：` +
                 (error instanceof Error ? error.message : String(error)),
             );
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            const target = backup();
-            throw new HostsConfigError(`${file} 顶层必须是对象（已备份到 ${target}，未覆盖）。`);
+            throw new HostsConfigError(`${file} 顶层必须是对象（未覆盖）。`);
         }
         if (!parsed.hosts || typeof parsed.hosts !== 'object' || Array.isArray(parsed.hosts)) {
-            const target = backup();
-            throw new HostsConfigError(`${file} 缺少 hosts 对象（已备份到 ${target}，未覆盖）。`);
+            throw new HostsConfigError(`${file} 缺少 hosts 对象（未覆盖）。`);
         }
         document = parsed;
     }
@@ -264,6 +257,7 @@ export function syncRemoteConfig({projectPath, servers}) {
             // 一条写错不能拖垮整份配置：记进 invalid 交给调用方点名，其它条目照常推。
             try {
                 assertDeploymentLocalPath('project', parsed);
+                assertExcludePatterns(mergedExclude);
             } catch (error) {
                 invalid.push({
                     server: serverName,
@@ -312,7 +306,7 @@ export function syncRemoteConfig({projectPath, servers}) {
  *   projectPath: string,
  *   deployments: ReadonlyArray<Record<string, unknown>>,
  * }} options
- * @returns {{ added: string[], skipped: string[], orphaned: string[], problems: string[], changed: boolean }}
+ * @returns {{ skipped: string[], orphaned: string[] }}
  */
 export function mergeIdeDeployments({projectPath, deployments}) {
     const file = remoteConfigPath(projectPath);
@@ -323,15 +317,8 @@ export function mergeIdeDeployments({projectPath, deployments}) {
         try {
             document = JSON.parse(text);
         } catch (error) {
-            // 和 syncRemoteConfig 一样先留一份 .bad，避免用户改坏后再也找不回原内容。
-            const target = `${file}.bad`;
-            try {
-                copyFileSync(file, target);
-            } catch {
-                // 备份失败不改变「拒绝覆盖」的行为
-            }
             throw new HostsConfigError(
-                `${file} 不是合法 JSON（已备份到 ${target}，未覆盖）：` +
+                `${file} 不是合法 JSON（未覆盖）：` +
                 (error instanceof Error ? error.message : String(error)),
             );
         }
@@ -368,7 +355,7 @@ export function mergeIdeDeployments({projectPath, deployments}) {
         else orphaned.push(trimmed);
     }
 
-    return {added: [], skipped, orphaned, problems: [], changed: false};
+    return {skipped, orphaned};
 }
 
 export function writeJsonAtomic(file, value) {

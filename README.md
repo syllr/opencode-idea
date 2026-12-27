@@ -61,17 +61,20 @@ V2 解析目录插件时找 `<dir>/index.*`（仓库根的 `index.js` 负责转�
 | `/run-docker-manager` | docker 配置的增 / 删 / 改（加载 `run-config-manager`） |
 | `/workflow` | 列出 / 执行 `workflow-*` skill |
 | `/workflow-manager` | 增 / 删 / 改 `workflow-*` skill |
+| `/plan-list` | 直接生成 `~/.opencode/plan` 下的 plan 表格 |
+| `/plan-delete` | 提示词命令：AI 匹配候选、确认后删除指定 plan |
+| `/plan-choose` | 提示词命令：选一份 plan 作为后续对话依据 |
 
 ### `/open-in-ide` 的判定
 
-- 从 `64342` 起扫描 `64342–64361`（IDE 端口可漂移/自配），用 `get_project_env` 比较项目路径
+- 从 `64342` 起扫描 `64342–64361`（IDE 端口可漂移/自配），用 `get_project_context` 比较项目路径
 - **`ok`**：项目已打开 → 直接注册
 - **`busy`**：端口在、但索引/忙导致没答完 → **只按 1/2/4 秒退避重试，绝不拉起 IDE**
 - **`no-project`**：IDE 在、项目没开 → 显式命令前台 `open -a`；自动自愈用 `open -g`（不置前）
 - **`down`**：TCP 连不上 → 允许拉起；自动路径用 `open -g`，实际拉起最多 3 次，之后只探测
 - 插件侧按项目复用**一条** MCP session：探测和 env 刷新不再每次 initialize + DELETE（每次新建会话会让 IDEA 重注册全部工具并逐条广播 `ToolListChanged`）；空闲 5 分钟、删配置或插件卸载时关闭
 
-`prompt` 钩子里的探测最多等 6 秒；后台探测 / 显式命令的探测预算 25 秒，拉起 IDE 后再另等最多 60 秒。初始化 5 秒，`get_project_env` 单次 15 秒。
+`prompt` 钩子里的探测最多等 6 秒；后台探测 / 显式命令的探测预算 25 秒，拉起 IDE 后再另等最多 60 秒。初始化 5 秒，`get_project_context` 单次 15 秒。
 
 ### 结果反馈
 
@@ -107,7 +110,7 @@ deployment 的**唯一事实源**是项目里的 `.opencode/remote-shell/hosts.j
 - **server**：IDE SSH 配置 → hosts.json（只写连接字段，保留已有 `alias` / deployments / exclude）
 - **deployment**：hosts.json 是唯一事实源 → 推 IDE；IDE 有、hosts.json 没有的**只报告，不自动导入**
 - 推 IDE 只增/改，**不删**；项目级 `localPath` 不合规会点名原因，其余合规条目照常推
-- hosts.json 损坏时**不覆盖**：备份成 `hosts.json.bad` 并报错；插件写回是原子写
+- hosts.json 损坏时**不覆盖**：报错并保持原文件；插件写回是原子写
 - server 级 `exclude` 会合并到推给 IDE 的 deployment
 - **全局 hosts.json 的 deployment 不会推 IDE**，只参与本机 `remote_*`，列表标 `[全局，不推 IDE]`
 
@@ -201,6 +204,9 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | `remote-file-manager` | 只改 `hosts.json` 里的 deployment；10s 自动同步 IDE。server 去 IDE 配 |
 | `run-config-manager` | `.run/*.run.xml`、Before launch、service / job / docker 三种配置的增删改 |
 | `workflow-manager` | 把可重复的确定性流程固化成 `workflow-*` skill；**先定触发档位**，流程里可以调用三种 run 工具 |
+| `plan-add` | 在 `~/.opencode/plan` 下新建 plan（只留最新有效内容、写前确认） |
+| `plan-edit` | 修改 `~/.opencode/plan` 下已有 plan（最新结论覆盖旧内容、去掉已完成与历史） |
+| `plan-tidy` | 整理 `~/.opencode/plan`：大 plan 拆分、重叠 plan 合并、完成后收尾 |
 
 `workflow-*` 的 description 前缀标注触发档位：`[AI 可触发]` / `[需授权]` / `[仅用户]`。
 `/workflow` 按档位决定能不能执行：`仅用户` 只说明步骤，`需授权` 先拿授权，`AI 可触发` 直接跑。
@@ -250,7 +256,7 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | `launchCooldownsMs` | `[1000, 2000, 4000]` | 与探测共用 1/2/4 退避 |
 | `launchMaxAttempts` | `3` | 实际拉起 IDE 最多次数；之后只探测 |
 | `mcpProbeTimeoutMs` | `25000` | 一次探测总预算 |
-| `probeAttemptTimeoutMs` | `15000` | 单次 `get_project_env` 等待上限 |
+| `probeAttemptTimeoutMs` | `15000` | 单次 `get_project_context` 等待上限 |
 | `probeRetryBackoffsMs` | `[1000, 2000, 4000]` | 单次探测内遇到 `busy` 的重试间隔 |
 | `mcpStartTimeoutMs` | `60000` | 拉起 IDE 后等它就绪的上限（显式 `open -a` / 自动 `open -g`） |
 | `toolRefreshTimeoutMs` | `5000` | 注册 MCP server 后等工具目录的上限 |

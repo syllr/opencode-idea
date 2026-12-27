@@ -51,19 +51,6 @@ export function projectHostsPath(projectPath) {
  */
 
 /**
- * 读一个 hosts.json，返回服务器列表；文件不存在 / 内容坏 / 字段不全时返回空数组。
- *
- * `source` 由调用方给：同一个文件在"项目级"和"全局"两个位置读时，条目要能区分。
- *
- * @param {string} path
- * @param {'ide' | 'project' | 'global'} source
- * @returns {RemoteServer[]}
- */
-export function readHostsFile(path, source) {
-    return readHostsFileReport(path, source).servers;
-}
-
-/**
  * 读 hosts.json 并保留解析错误，供 `remote_list_servers` 显式告警。
  *
  * @param {string} path
@@ -301,25 +288,6 @@ export function assertExcludePatterns(patterns) {
 }
 
 /**
- * 判断一个相对路径是否被排除。
- *
- * 规则：命中 `p === pattern` 或 `p` 以 `pattern + "/"` 开头。
- *
- * @param {string} relative 相对 mapping 根的路径，使用 `/`
- * @param {ReadonlyArray<string>} patterns
- */
-export function isExcluded(relative, patterns) {
-    if (patterns.length === 0) return false;
-    const path = relative.replace(/^\.\//, '').replace(/\/+$/, '');
-    return patterns.some((raw) => {
-        // `a/` / `./a` 和 `a` 是同一个排除目标；不归一的话目录前缀永远匹配不到。
-        const pattern = raw.replace(/^\.\//, '').replace(/\/+$/, '');
-        if (!pattern) return false;
-        return path === pattern || path.startsWith(`${pattern}/`);
-    });
-}
-
-/**
  * 解析一个 server 上的路径映射。缺 name / localPath / deployPath 的条目直接丢掉 ——
  * 少了任何一头都传不了。
  *
@@ -414,16 +382,6 @@ export function assertDeploymentLocalPath(source, deployment) {
     if (typeof rawDeployPath === 'string') {
         assertAbsoluteDeployPath(name, rawDeployPath);
     }
-}
-
-/**
- * 项目级相对路径 → 绝对路径；全局/已绝对的原样返回。
- *
- * @param {string} projectPath
- * @param {string} localPath
- */
-export function resolveLocalPath(projectPath, localPath) {
-    return isAbsolute(localPath) ? localPath : resolve(projectPath, localPath);
 }
 
 /**
@@ -571,28 +529,6 @@ function mergeDeployments(base, override) {
 export function findServer(servers, name) {
     return servers.find((server) => server.name === name)
         ?? servers.find((server) => server.alias === name);
-}
-
-/**
- * 找不到 deployment 时给模型的文本：列出全部候选（名字 / 两端目录 / 所属服务器）。
- *
- * @param {ReturnType<typeof collectDeployments>} deployments
- * @param {string} wanted
- */
-export function deploymentNotFoundText(deployments, wanted) {
-    if (deployments.length === 0) {
-        return `没有名为 "${wanted}" 的 deployment，当前也没有任何路径映射。` +
-            `在 hosts.json 的 host 条目下加 deployments。`;
-    }
-    const lines = deployments.map((deployment) =>
-        `- ${deployment.name}  ${deployment.localPath} ↔ ${deployment.server.name}:${deployment.deployPath}`);
-    return [
-        `没有名为 "${wanted}" 的 deployment。当前全部可用：`,
-        '',
-        ...lines,
-        '',
-        '如果指的是其中一条，用它的名字重新调用。',
-    ].join('\n');
 }
 
 /**

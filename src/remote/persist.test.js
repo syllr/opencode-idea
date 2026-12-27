@@ -172,7 +172,7 @@ describe('syncRemoteConfig', () => {
         expect(result.syncTargets).toEqual([]);
     });
 
-    it('旧文件坏掉时备份并报错，不覆盖原文件', () => {
+    it('旧文件坏掉时报错，不覆盖原文件，也不另存备份', () => {
         const projectPath = project();
         const file = remoteConfigPath(projectPath);
         const dir = join(projectPath, '.opencode', 'remote-shell');
@@ -181,7 +181,7 @@ describe('syncRemoteConfig', () => {
 
         expect(() => syncRemoteConfig({projectPath, servers: [server('a')]})).toThrow(/不是合法 JSON/);
         expect(readFileSync(file, 'utf8')).toBe('{not json');
-        expect(readdirSync(dir)).toContain('hosts.json.bad');
+        expect(readdirSync(dir)).toEqual(['hosts.json']);
     });
 
     it('内容没变时不重写（mtime 不变）', () => {
@@ -213,6 +213,27 @@ describe('syncRemoteConfig', () => {
         const result = syncRemoteConfig({projectPath, servers: []});
 
         expect(result.syncTargets[0].deployments[0].exclude).toEqual(['node_modules', 'target']);
+    });
+
+    it('通配符 exclude 记进 invalid，不推给 IDE', () => {
+        const projectPath = project();
+        mkdirSync(join(projectPath, '.opencode', 'remote-shell'), {recursive: true});
+        writeFileSync(remoteConfigPath(projectPath), JSON.stringify({
+            hosts: {
+                a: {
+                    host: 'h',
+                    username: 'u',
+                    deployments: [{name: 'app', localPath: 'apps/app', deployPath: '/srv/app', exclude: ['logs/*.log']}],
+                },
+            },
+        }));
+
+        const result = syncRemoteConfig({projectPath, servers: []});
+
+        expect(result.syncTargets).toEqual([]);
+        expect(result.invalid).toHaveLength(1);
+        expect(result.invalid[0].deployment).toBe('app');
+        expect(result.invalid[0].message).toContain('不支持通配符');
     });
 });
 
@@ -320,7 +341,6 @@ describe('IDE-only deployment', () => {
                 {name: 'ide-only', server: 'mbp', localPath: 'src', deployPath: '/srv/ide', exclude: []},
             ],
         });
-        expect(result.added).toEqual([]);
         expect(result.skipped).toEqual(['kept']);
         expect(result.orphaned).toEqual(['ide-only']);
         expect(readFileSync(file, 'utf8')).toBe(before);
