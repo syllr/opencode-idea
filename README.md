@@ -11,7 +11,7 @@
 - **接入 IDE**：把当前项目注册成一个 MCP server（固定名 `ide`），开启 Code Mode —— 模型通过 `execute` 里的 `tools.ide.<tool>` 调用
 - **远程能力**：`remote_shell` / `tools.ide.upload_deployment` / `download_deployment` / `remote_list_servers`
 - **部署**：通过 IDE 的 `docker-deploy` run configuration 部署 Compose 项目 / 镜像
-- **工具治理**：合并工具引导、隐藏不需要的 IDE 工具、接管少数参数和描述
+- **工具治理**：合并工具引导、白名单保留需要的 IDE 工具、接管少数参数和描述
 
 ## 安装
 
@@ -97,14 +97,14 @@ deployment 的**唯一事实源**是项目里的 `.opencode/remote-shell/hosts.j
 - Docker 部署用的是 IDE 里配置的 Docker server，与 `hosts.json` 的 server 名无关（可以同名，但不要互相推断）
 - `shell` 选远端命令方言：不写或写 `posix` 就是 POSIX shell；Windows 机器写 `powershell`，
   目录包装改用 `Set-Location -LiteralPath`，输出按 UTF-8 解码（PS 5.1 默认吐系统代码页）
-- 三层合并口径、重名冲突、哪些条目推 IDE：见 `remote-file-manager` skill
+- 三层合并口径、重名冲突、哪些条目推 IDE：见 `remote-file-manager` skill 的「三层合并与推送规则」
 
 ### hosts.json 与 IDE 的自动同步
 
 接入 IDE 后，插件每 10s 取一次 `get_project_context` 的全量快照并合并；
 两边都没变时，`hosts.json` 不落盘、`sync_deployments` 返回 `unchanged`，这一轮没有副作用：
 
-- **server**：IDE SSH 配置 → hosts.json（只写连接字段，保留已有 `alias` / deployments / exclude）
+- **server**：IDE SSH 配置 → hosts.json（插件自动回写连接字段与凭据，保留已有 `alias` / deployments / exclude）
 - **deployment**：hosts.json 是唯一事实源 → 推 IDE；IDE 有、hosts.json 没有的**只报告，不自动导入**
 - 推 IDE 只增/改，**不删**；项目级 `localPath` 不合规会点名原因，其余合规条目照常推
 - hosts.json 损坏时**不覆盖**：报错并保持原文件；插件写回是原子写
@@ -127,8 +127,8 @@ deployment 的**唯一事实源**是项目里的 `.opencode/remote-shell/hosts.j
 }
 ```
 
-server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 SSH Configurations 里配，
-不要写进 hosts.json；需要新机器时让用户先去 IDE 加。
+server 的连接信息（host / 端口 / 账号 / 密码 / 私钥）在 IDE 的 SSH Configurations 里配；
+不要手工编辑 hosts.json 里的连接字段（插件会按 IDE 配置回写，覆盖手写值）。需要新机器时让用户先去 IDE 加。
 
 `remote_list_servers` 里每条 deployment 会带
 `[已同步到 IDE（created/updated/unchanged）]`、`[待对账]`、`[全局，不推 IDE]` 或 `[未推到 IDE：…]`。
@@ -201,25 +201,26 @@ run configuration 是项目资产：`.run/<名字>.run.xml`。增删改走 `run-
 | `remote-file-manager` | 只改 `hosts.json` 里的 deployment；10s 自动同步 IDE。server 去 IDE 配 |
 | `run-config-manager` | `.run/*.run.xml`、Before launch、service / job / docker 三种配置的增删改 |
 | `workflow-manager` | 把可重复的确定性流程固化成 `workflow-*` skill；**先定触发档位**，流程里可以调用三种 run 工具 |
-| `plan-add` | 在 `~/.opencode/plan` 下新建 plan（只留最新有效内容、写前确认） |
-| `plan-edit` | 修改 `~/.opencode/plan` 下已有 plan（最新结论覆盖旧内容、去掉已完成与历史） |
-| `plan-tidy` | 整理 `~/.opencode/plan`：大 plan 拆分、重叠 plan 合并、完成后收尾 |
-| `plan-manage` | 查看 / 选择 / 删除 `~/.opencode/plan` 下的 plan |
+
+Plan 管理（`plan-add` / `plan-edit` / `plan-tidy` / `plan-manage`）与 Plan agent 提示由 `opencode-canon` 插件在项目启用时提供；本插件不注入 Plan skill 提示。
 
 `workflow-*` 的 description 前缀标注触发档位：`[AI 可触发]` / `[需授权]` / `[仅用户]`。
 `/workflow` 按档位决定能不能执行：`仅用户` 只说明步骤，`需授权` 先拿授权，`AI 可触发` 直接跑。
 
-发布 / 回滚 / 环境说明书归项目自己的部署 skill（如 `deploy-ops`）。
+发布 / 回滚 / 环境说明书归项目自己的部署 workflow 或运行说明。
 
 ## 工具引导与接管
 
 - `src/tool-guidance.template.md`：远端工具与跨工具规则（同步 vs 部署、skill 触发、异步轮询），**始终注入**
 - `src/ide-guidance.template.md`：IDE 工具，只在 IDE 连接着（`ctx.mcp.list()` 报 connected）时注入
 - 两份都是纯 Markdown，无占位符
-- 隐藏 60 个 IDE 工具（`HIDDEN_IDE_TOOL_SUFFIXES`，通过 `ctx.tool.transform` 从注册表删除，Code Mode 的 catalog 随之消失），包括 VCS、Router、Debugger、Dev Kit、Inspection、
-  解释器环境、IDE 终端、数据库、文件搜索、建文件、`execute_run_configuration`、`get_project_env`、
-  `get_ssh_servers` / `sync_deployments`
-- 14 条工具描述覆盖；参数接管：`rebuild` / `include_external` 删除，`list_directory_tree.maxDepth` 抬到至少 50
+- 只保留 `ALLOWED_IDE_TOOL_SUFFIXES` 白名单里的 IDE 工具（通过 `ctx.tool.transform` 的 `remove` 从注册表删除其余工具，
+  Code Mode 的 catalog 随之消失）：6 个工具（`get_symbol_info` / `lint_files` / `get_file_problems` / `build_project` / `reformat_file` /
+  `rename_refactoring`）、run configuration / Docker 工具和 `upload_deployment` / `download_deployment`；其余 IDE 内置工具、
+  旧版配套插件工具、内部数据通道（`get_project_context` / `sync_deployments` 仍由插件直调）以及未来新增工具默认隐藏
+- 保留的 6 个工具在 Code Mode catalog 中 `pinned`（每次请求直接列出路径、签名与描述），run configuration /
+  Docker / deployment 工具不常驻（由 skill 与引导点名）
+- 6 条工具描述覆盖；参数接管：`build_project.rebuild` 删除（强制全量构建）
 - IDE 工具的结构化输出会追加成文本（`structuredContent`），否则模型看不到 `history[]` / `beforeRunTasks[]`
 
 ## 配置

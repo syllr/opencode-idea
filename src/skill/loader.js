@@ -73,12 +73,37 @@ export function parseSkillFrontmatter(text, source) {
   if (!match) throw new Error(`${source}: ${SKILL_FILE_NAME} must start with a YAML frontmatter block`);
   /** @type {Record<string, string>} */
   const fields = {};
-  for (const raw of match[1].split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line === '' || line.startsWith('#')) continue;
-    const entry = /^([A-Za-z0-9_/-]+):[ \t]*(.*)$/.exec(line);
-    if (!entry) throw new Error(`${source}: unsupported frontmatter line: ${line}`);
-    fields[entry[1]] = unquote(entry[2].trim());
+  const lines = match[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    if (raw.trim() === '' || raw.trim().startsWith('#')) continue;
+    const indent = raw.match(/^\s*/)[0].length;
+    const entry = /^\s*([A-Za-z0-9_./-]+):[ \t]*(.*)$/.exec(raw);
+    if (!entry) throw new Error(`${source}: unsupported frontmatter line: ${raw.trim()}`);
+    const key = entry[1];
+    const rest = entry[2].trim();
+    const indicator = /^([>|])([+-]?)$/.exec(rest);
+    if (indicator) {
+      const block = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j];
+        if (!next.trim()) {
+          block.push('');
+          j += 1;
+          continue;
+        }
+        if (next.match(/^\s*/)[0].length <= indent) break;
+        block.push(next.trim());
+        j += 1;
+      }
+      const joined = indicator[1] === '>' ? block.join(' ') : block.join('\n');
+      const chomp = indicator[2];
+      fields[key] = (chomp === '-' ? joined : chomp === '+' ? `${joined}\n` : joined).trim();
+      i = j - 1;
+      continue;
+    }
+    fields[key] = unquote(rest);
   }
   return fields;
 }
@@ -102,8 +127,12 @@ export function parseSkillFrontmatter(text, source) {
  * @returns {boolean | undefined}
  */
 export function readAutoinvoke(fields, source) {
-  const raw = fields['opencode/autoinvoke'];
-  if (raw === undefined) return undefined;
+  const raw = fields['opencode/autoinvoke'] ?? fields['metadata.opencode/autoinvoke'];
+  if (raw === undefined) {
+    if (fields['disable-model-invocation'] === 'true') return false;
+    if (fields['disable-model-invocation'] === 'false') return undefined;
+    return undefined;
+  }
   if (raw === 'true') return true;
   if (raw === 'false') return false;
   throw new Error(`${source}: "opencode/autoinvoke" must be true or false, got "${raw}"`);
@@ -166,4 +195,30 @@ export function readSkills() {
     .map((entry) => entry.name)
     .sort()
     .map((id) => readSkillPackage(id));
+}
+
+/**
+ * Same as `readSkills`, but skips one broken skill instead of failing the whole plugin.
+ *
+ * @returns {Array<{ skill: { id: string, name: string, description: string, autoinvoke?: boolean, path: string, content: string } }>}
+ */
+export function readSkillsSafely() {
+  if (typeof readdirSync !== 'function') return [];
+  const out = [];
+  try {
+    const ids = readdirSync(SKILLS_DIR, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    for (const id of ids) {
+      try {
+        out.push(readSkillPackage(id));
+      } catch {
+        // One malformed skill must not disable the whole plugin.
+      }
+    }
+  } catch {
+    return [];
+  }
+  return out;
 }

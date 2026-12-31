@@ -13,11 +13,9 @@
 //      reading, writing and searching stay on the native tools.
 //
 //   Rule 2 used to read "only IDE-only capability" — but "IDE-only" is not a
-//   property of the tool, it is a property of the MODEL: OpenCode's own
-//   multi-file `patch` exists, it is just only exposed to GPT models, so on
-//   any other model `apply_patch` is the only multi-file writer there is. The
-//   question to ask is therefore not "does the native tool exist" but "can the
-//   native tool do this well here".
+//   property of the tool, it is a property of the MODEL. The question to ask is
+//   therefore not "does the native tool exist" but "can the native tool do this
+//   well here".
 //
 //   The document is organised by THAT question, and the first section answers
 //   it by scope: inside a project the native tools lead and the IDE tools fill
@@ -32,16 +30,6 @@
 // once when the round is over, never one check per keystroke and never zero
 // checks. Spelling out both failure modes is the point — "always check" is as
 // wrong as "never check", and only the model knows which round it is in.
-//
-// 符号 carries the same kind of *when*, for the same reason. In the observed
-// session (a JetBrains plugin job on the IntelliJ Platform API) the model ran 398
-// shells and mentioned `javap` 175 times in its own reasoning while mentioning
-// `search_symbol` three times, two of which were after the user insisted. So the
-// text now names the *situation* first ("you want to know how this class or
-// method is implemented"), then bans the route it actually takes (`javap`,
-// `unzip` on a hand-assembled jar path) with the reason that wins that argument:
-// the IDE index holds the copy the project compiles against, and it hands back
-// decompiled source instead of a bytecode listing.
 //
 // ## 一个会话,一个项目,一套前缀
 //

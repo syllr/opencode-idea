@@ -40,7 +40,7 @@
 
 - **项目级 `.opencode/remote-shell/hosts.json` 会写回 IDE 的 SSH 连接字段（含 `password` / `passphrase`）**：
   这是有意设计，供 IDE 断开时 `remote_*` 仍能工作，不要改成不落盘凭据。
-  项目侧必须把 `.opencode/remote-shell/` 加入 `.gitignore`，凭据不入库。
+  是否将 `.opencode/remote-shell/` 加入 `.gitignore` 由各项目自身规则决定（本仓库自己忽略该目录），不要把“凭据不入库”写成对消费项目的强制约束。
 
 ## 发布规则
 

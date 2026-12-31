@@ -4,7 +4,6 @@ import {
   applyIdeToolDefaults,
   forcedToolNames,
   hideForcedArguments,
-  raiseMinimumArguments,
   removeSchemaProperty,
 } from './idea-tool-defaults.js';
 
@@ -118,6 +117,7 @@ describe('removeSchemaProperty', () => {
     // 调用方靠引用相同来跳过这次编辑,所以"多余的 schema 重建"必须是看得见的。
     const input = schema();
     expect(removeSchemaProperty(input, 'absent')).toBe(input);
+    expect(removeSchemaProperty(input, 'absent')).toBe(input);
     expect(removeSchemaProperty(input, 'timeout')).not.toBe(input);
   });
 
@@ -186,93 +186,12 @@ describe('hideForcedArguments', () => {
   });
 });
 
-describe('raiseMinimumArguments', () => {
-  it('raises a missing or too-small maxDepth to the floor', () => {
-    for (const tool of ['ide_list_directory_tree']) {
-      const missing = {};
-      expect(raiseMinimumArguments(tool, missing, PREFIXES)).toBe(true);
-      expect(missing).toEqual({ maxDepth: 50 });
-
-      // 显式要了浅树也抬:实际渲染比 maxDepth 少一层,浅值正是这次踩坑的地方。
-      const small = { maxDepth: 6 };
-      expect(raiseMinimumArguments(tool, small, PREFIXES)).toBe(true);
-      expect(small.maxDepth).toBe(50);
-
-      // 字符串不是可信的深度,按"没给"处理。
-      const stringy = { maxDepth: '6' };
-      expect(raiseMinimumArguments(tool, stringy, PREFIXES)).toBe(true);
-      expect(stringy.maxDepth).toBe(50);
-    }
-  });
-
-  it('keeps a larger value and never lowers it', () => {
-    const input = { maxDepth: 200 };
-    expect(raiseMinimumArguments('ide_list_directory_tree', input, PREFIXES)).toBe(false);
-    expect(input.maxDepth).toBe(200);
-  });
-
-  it('touches only the tool it owns, and is idempotent', () => {
-    for (const tool of [
-      'ide_build_project',
-      'ide_read_file',
-      'list_directory_tree',
-      'other_list_directory_tree',
-    ]) {
-      const input = { maxDepth: 3 };
-      expect(raiseMinimumArguments(tool, input, PREFIXES)).toBe(false);
-      expect(input.maxDepth).toBe(3);
-    }
-
-    const input = {};
-    expect(raiseMinimumArguments('ide_list_directory_tree', input, PREFIXES)).toBe(true);
-    expect(raiseMinimumArguments('ide_list_directory_tree', input, PREFIXES)).toBe(false);
-    expect(input).toEqual({ maxDepth: 50 });
-  });
-
-  it('is safe on a missing or malformed draft', () => {
-    for (const input of [undefined, null, 'string', 7, true]) {
-      expect(() => raiseMinimumArguments('ide_list_directory_tree', input, PREFIXES)).not.toThrow();
-      expect(raiseMinimumArguments('ide_list_directory_tree', input, PREFIXES)).toBe(false);
-    }
-  });
-});
-
-describe('被插件接管的参数', () => {
-  it('search_symbol 的 include_external 对模型不可见，但每次调用都是开的', () => {
-    const tools = {
-      ide_search_symbol: {
-        description: 'original',
-        input: {
-          type: 'object',
-          properties: { q: { type: 'string' }, include_external: { type: 'boolean' } },
-          required: ['q'],
-        },
-      },
-    };
-    const editor = {
-      tools,
-      get: (id) => tools[id],
-      update: (id, update) => {
-        const draft = { ...tools[id] };
-        update(draft);
-        tools[id] = draft;
-      },
-    };
-
-    hideForcedArguments(editor, PREFIXES);
-    expect(tools.ide_search_symbol.input.properties.include_external).toBeUndefined();
-
-    const input = {};
-    expect(applyIdeToolDefaults('ide_search_symbol', input, PREFIXES)).toBe(true);
-    expect(input.include_external).toBe(true);
-  });
-});
-
 describe('applyDescriptionOverrides', () => {
   it('整段替换被覆盖工具的描述，其他工具不动', () => {
     const tools = {
-      ide_search_symbol: {description: 'original', input: {}},
-      ide_read_file: {description: 'original', input: {}},
+      ide_build_project: {description: 'original', input: {}},
+      ide_lint_files: {description: 'original', input: {}},
+      ide_get_symbol_info: {description: 'original', input: {}},
       ide_something_else: {description: 'original', input: {}},
     };
     const editor = {
@@ -287,8 +206,9 @@ describe('applyDescriptionOverrides', () => {
 
     applyDescriptionOverrides(editor, PREFIXES);
 
-    expect(tools.ide_search_symbol.description).not.toBe('original');
-    expect(tools.ide_read_file.description).not.toBe('original');
+    expect(tools.ide_build_project.description).not.toBe('original');
+    expect(tools.ide_lint_files.description).not.toBe('original');
+    expect(tools.ide_get_symbol_info.description).not.toBe('original');
     // 没被覆盖的工具保持原样
     expect(tools.ide_something_else.description).toBe('original');
   });

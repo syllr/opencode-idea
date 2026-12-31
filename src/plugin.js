@@ -35,7 +35,7 @@
 // avoids a runtime dependency on `@opencode/plugin`; the only runtime dependency
 // is `ssh2`.
 
-import {statSync} from 'node:fs';
+import {readFileSync, statSync} from 'node:fs';
 
 import {
     callTool,
@@ -54,9 +54,8 @@ import {
     applyDescriptionOverrides,
     applyIdeToolDefaults,
     hideForcedArguments,
-    raiseMinimumArguments,
 } from './mcp/idea-tool-defaults.js';
-import {appendDirectoryTreeTruncationNotice, appendIdeStructuredOutput} from './mcp/idea-tool-output.js';
+import {appendIdeStructuredOutput} from './mcp/idea-tool-output.js';
 import {currentProjectPath} from './project.js';
 import {RETRY_BACKOFF_MS, retryDelayMs} from './backoff.js';
 import {deriveConnection, healthFromProbe, nextProbeFailure} from './ide-connection.js';
@@ -80,8 +79,7 @@ import {
     parseMark,
     serializeMark,
 } from './ide-projects.js';
-import {readSkills} from './skill/loader.js';
-import {appendPlanGuidance, planDirectory} from './plan.js';
+import {readSkillsSafely} from './skill/loader.js';
 import {logEvent} from './log.js';
 import {
     createRemoteToolset,
@@ -307,202 +305,112 @@ export function ideServersFromResult(result) {
 }
 
 /**
- * IDE MCP tools that must never reach the model, listed by **suffix**.
+ * IDE MCP tools exposed to the model, listed by **suffix**.
  *
  * 存后缀而不是完整工具名:IDE 工具都以 `ide_` 开头,写死 `idea_...` 会永远命中不了。
- * 展开由 `removeHiddenIdeTools` 按当前前缀从注册表里删除。
+ * 其余 IDE 工具由 `removeDisallowedIdeTools` 按当前前缀从注册表里删除。
  *
- * Grouped by the IDE's Exposed Tools page so the list stays auditable. Anything
- * listed here is stripped from every model request, even while the IDE is up.
- *
- * - VCS: `git_status` returns porcelain codes only and `get_repositories` is
- *   covered by the native git tool, which also handles diff/log/blame.
- * - Router: `execute_tool` is the IDE's router-mode dispatcher. Router-only
- *   mode is off, so every routed tool is exposed directly with its full schema
- *   and this dispatcher is redundant. Revisit if router-only mode is enabled.
- * - Debugger (`xdebug_*`): the Debugger MCP toolset. Rarely needed, and a real
- *   debug session is driven from the IDE window anyway.
- * - Dev Kit MCP: IntelliJ Platform plugin-development tools (Split Mode module
- *   kinds, the New IntelliJ Module scaffold, Read/Write lock and EDT threading
- *   analysis). Useless outside IntelliJ Platform plugin work.
- * - Inspection KTS MCP: inspection.kts authoring helpers (PSI tree, API docs,
- *   examples, run). Also IntelliJ Platform plugin-development only.
- * - Python Environment MCP: Python interpreter detection and configuration.
- *   Hidden; a project's interpreter is chosen in the IDE's own settings, and the
- *   model has no business reconfiguring it.
- * - Database: the connection tools (`create` / `edit`) stay hidden because the
- *   user configures data sources in the IDE. The query tools are hidden too —
- *   the IDE is not this plugin's idea of a database client, and a model that
- *   wants to inspect a database should be told to use a real one.
- * - Plain file **search**: `search_text` / `search_regex` / `search_file` each
- *   have a native tool that does the job (`grep` / `grep -E` / `glob`);
- *   routing them through the IDE only adds a hop. `read_file` is NOT hidden —
- *   it is the only way to read a file inside a jar (`<jar>!/<entry>`) or the
- *   JDK's `jrt://` image, so the guidance keeps it for exactly that and sends
- *   ordinary reads to the native tool.
- * - Plain file **write**: `create_new_file` is **hidden** — the native `write`
- *   does the same job without the extra hop. `apply_patch` is **kept**, and the
- *   reason it used to be hidden turned out to be wrong.
- *   It was hidden because "the IDE's patch tool is brittle in a way that costs
- *   real time — it matches hunks by exact context text, so a quote or a corner
- *   bracket normalised somewhere on the way in fails the whole hunk
- *   (`Hunk context not found`)". Measured against a real IDE (2026.2.3), that
- *   brittleness is **contained, not destructive**: a hunk that does not match
- *   fails on its own and leaves the file untouched, and the tool names the file
- *   it failed on ("scratch/a.ts: Hunk context not found"). It is not a reason
- *   to hide the tool.
- *   What made it worth keeping is what it does that nothing else here does:
- *   **one call patches many files** (Codex `*** Update File:` sections or a
- *   unified git diff, both verified). The native `edit` / `write` are
- *   single-file. OpenCode has a multi-file `patch` of its own — a DIFFERENT
- *   tool, with a different parameter and a different patch dialect, and it is
- *   only exposed to GPT models — so on any other model there is nothing for a
- *   "same change across a dozen files" job. Measured, the model answered that
- *   gap by writing a Python script that rewrites whole files: slower, and it
- *   silently reformats the parts it was not asked to touch. `apply_patch`
- *   touches only the lines it declares, reports how many hunks applied, and
- *   names the ones that did not.
- *   The guidance never mentions the native `patch`: most models do not have it
- *   in their tool list, and naming a tool that is not there only makes the
- *   model look for it (or mix the two parameter names up).
- *   `rename_refactoring` and `reformat_file` stay: both are capabilities the
- *   native tools do not have.
- * - IDE terminal: `execute_terminal_command` does NOT inherit the project's
- *   environment. It was exposed on the assumption that it ran with the SDKs the
- *   user configured in the IDE (JDK, Node, Python, ...), but measured against a
- *   real IDE it brings no environment a native `shell` call does not already
- *   have. The project environment is delivered by `get_project_context` through the
- *   plugin's own `shell` hook, so the native shell IS the project shell. Remote
- *   commands are handled by this plugin's `remote_shell` (over SSH) instead of the
- *   IDE's own remote terminal, so those tools are hidden as well.
- * - Environment / credential channels: `get_project_context` and
- *   `get_project_context.servers` are data channels for this plugin, not tasks. The
- *   model never needs them, and exposing them only invites calls that duplicate
- *   what the plugin already does.
+ * 白名单之外默认隐藏：IDE 内置的代码查询/编辑/终端/数据库/调试等工具、已退役的配套插件工具
+ * 和内部数据通道都不给模型；未来 IDE 新增的工具也默认不可见。新增可见工具时同步这张表。
+ * 内部数据通道 `get_project_context` / `sync_deployments` 由插件通过 HTTP 直调，不在此表。
  */
-export const HIDDEN_IDE_TOOL_SUFFIXES = [
-    // VCS
-    'git_status',
-    'get_repositories',
-    // Router
-    'execute_tool',
-    // Run: the built-in `execute_run_configuration` waits for the process to EXIT, which is
-    // wrong for services (never exits) and useless for Docker deployments (no Run content at
-    // all). The dedicated `run_service` / `run_job` / `run_docker` tools return what each kind
-    // actually means — triggered / exit code / deployment status — and its "temporary
-    // configuration from a code location" mode is not needed here. Keeping it would only give
-    // the model another way to hang.
-    'execute_run_configuration',
-    // `get_run_configurations` is the built-in listing tool; the companion plugin's
-    // `list_run_configurations` replaces it (kind filter + our shape). Leaving both visible made the
-    // model call the wrong one and get a different JSON shape.
-    'get_run_configurations',
-    // IDE terminal: no advantage over the native shell (see the note above).
-    'execute_terminal_command',
-    // Remote terminal / transfer: replaced by this plugin's remote_shell and the IDE's own
-    // upload_deployment / download_deployment. These suffixes name tools the companion plugin
-    // no longer ships — they stay here so an older installation cannot leak them to the model.
-    'execute_in_remote_host',
-    'terminal_read',
-    'terminal_interrupt',
-    'list_terminals',
-    'list_server_deployments',
-    'upload_to_deployment',
-    'download_from_deployment',
-    'get_deployment_task_status',
-    // The one read channel: project env + SSH credentials + deployment mappings. Consumed by
-    // the shell hook, remote_shell and the periodic reconcile (see the note above).
-    'get_project_context',
-    // Retired names from the previous channel split: keep hiding them so a not-yet-upgraded
-    // companion plugin cannot leak them to the model.
-    'get_project_env',
-    'get_ssh_servers',
-    // Deployment writer: consumed by the periodic reconcile (hosts.json → IDE).
-    'sync_deployments',
-    // Debugger
-    'xdebug_control_session',
-    'xdebug_evaluate_expression',
-    'xdebug_get_debugger_status',
-    'xdebug_get_frame_values',
-    'xdebug_get_stack',
-    'xdebug_get_threads',
-    'xdebug_get_value_by_path',
-    'xdebug_list_breakpoints',
-    'xdebug_remove_breakpoint',
-    'xdebug_run_to_line',
-    'xdebug_set_breakpoint',
-    'xdebug_set_variable',
-    'xdebug_start_debugger_session',
-    // Dev Kit MCP
-    'collect_split_mode_compatibility_issues',
-    'create_ij_module',
-    'find_lock_requirements_usages',
-    'find_threading_requirements_usages',
-    'recognize_ij_module_kind',
-    'recognize_split_mode_api_kind',
-    // Inspection KTS MCP
-    'generate_inspection_kts_api',
-    'generate_inspection_kts_examples',
-    'generate_psi_tree',
-    'run_inspection_kts',
-    // Python Environment MCP
-    'configure_python_interpreter',
-    'get_python_environment',
-    // Database: connections are the user's, and the IDE is not this plugin's
-    // database client.
-    'create_database_connection',
-    'edit_database_connection',
-    'list_database_connections',
-    'test_database_connection',
-    'list_database_schemas',
-    'list_schema_object_kinds',
-    'list_schema_objects',
-    'introspect_schema',
-    'get_database_object_description',
-    'execute_sql_query',
-    'fetch_query_result',
-    'preview_table_data',
-    'list_recent_sql_queries',
-    'cancel_sql_query',
-    // Plain file SEARCH with a native equivalent (`read_file` stays: only it can
-    // read inside a jar or the jrt:// image). Plain file WRITE stays visible on
-    // purpose — see the note above: writing through the IDE is what keeps the
-    // IDE's in-memory copy and the file on disk the same thing.
-    'search_text',
-    'search_regex',
-    'search_file',
-    // File WRITE: `create_new_file` is dropped (the native `write` covers it),
-    // but `apply_patch` STAYS — it is the only multi-file writer on models that
-    // do not get OpenCode's own `patch` tool (a DIFFERENT tool, GPT-only).
-    // `edit_file` is the companion plugin's own writer, dropped by the plugin
-    // itself — hiding it only covers the older installed copies.
-    'create_new_file',
-    'edit_file',
+export const ALLOWED_IDE_TOOL_SUFFIXES = [
+    // 保留的 IDE 代码能力
+    'get_symbol_info',
+    'lint_files',
+    'get_file_problems',
+    'build_project',
+    'reformat_file',
+    'rename_refactoring',
+    // Run configuration
+    'list_run_configurations',
+    'inspect_run_configuration',
+    'run_service',
+    'restart_service',
+    'stop_service',
+    'service_status',
+    'run_job',
+    'stop_job',
+    'job_status',
+    'list_running_services',
+    'list_running_jobs',
+    // Docker
+    'run_docker',
+    'docker_status',
+    'list_compose_projects',
+    'list_docker_configs',
+    // Deployment
+    'upload_deployment',
+    'download_deployment',
 ];
 
 /**
- * Remove the hidden IDE tools from one request's tool record, for every prefix.
- *
- * 入参是**后缀**列表,这里按当前前缀展开成完整工具名。
- *
- * @param {Record<string, unknown> | undefined} tools
- * @param {readonly string[]} suffixes
- * @param {readonly string[]} prefixes 当前所有项目的工具前缀（含下划线）。
+ * 常驻 Code Mode catalog 的 IDE 工具后缀：模型每次请求都直接看到路径、签名与描述。
+ * 与白名单分开：run config / Docker / deployment 工具仍靠白名单放行，但不常驻（由 skill 与引导点名）。
  */
+const PINNED_IDE_TOOL_SUFFIXES = [
+    'get_symbol_info',
+    'lint_files',
+    'get_file_problems',
+    'build_project',
+    'reformat_file',
+    'rename_refactoring',
+];
+
 /**
- * 从工具注册表里删掉不给模型看的 IDE 工具。
+ * 给指定 IDE 工具打上 Code Mode catalog 的 pinned 标记，保留 MCP 原有的 codemode 选项
+ * （例如只读工具带的 `idempotent`）。
+ *
+ * @param {{
+ *   get: (id: string) => { options?: { codemode?: unknown } } | undefined,
+ *   update: (id: string, update: (tool: { options?: { codemode?: unknown } }) => void) => void,
+ * }} editor
+ * @param {readonly string[]} suffixes
+ * @param {readonly string[]} prefixes
+ */
+function pinIdeTools(editor, suffixes, prefixes) {
+    for (const prefix of prefixes) {
+        for (const suffix of suffixes) {
+            const id = `${prefix}${suffix}`;
+            const tool = editor.get(id);
+            if (!tool) continue;
+            const codemode = tool.options?.codemode;
+            if (codemode === false) continue;
+            if (codemode && typeof codemode === 'object' && codemode.pinned === true) continue;
+            editor.update(id, (draft) => {
+                const current = draft.options?.codemode;
+                draft.options = {
+                    ...draft.options,
+                    codemode: {
+                        ...(current && typeof current === 'object' ? current : {}),
+                        pinned: true,
+                    },
+                };
+            });
+        }
+    }
+}
+
+/**
+ * 从工具注册表里删掉白名单之外的 IDE 工具。
  *
  * Code Mode 下这些工具不在请求的工具快照里（快照里只有 `execute`），所以只能在注册表这一层
  * 删除——`Tool.Service.transform` 的 `remove` 会同时把它们从 Code Mode 的 catalog 里拿掉。
  * 注册顺序决定了优先级：插件的 transform 晚于 MCP 的，因此删除会覆盖 MCP 的 `add`。
  *
- * @param {{ remove: (id: string) => void }} editor
+ * @param {{ list: () => ReadonlyArray<{ id?: string }>, remove: (id: string) => void }} editor
  * @param {readonly string[]} suffixes
  * @param {readonly string[]} prefixes
  */
-function removeHiddenIdeTools(editor, suffixes, prefixes) {
-    for (const prefix of prefixes) {
-        for (const suffix of suffixes) editor.remove(`${prefix}${suffix}`);
+function removeDisallowedIdeTools(editor, suffixes, prefixes) {
+    const allowed = new Set(suffixes);
+    for (const tool of editor.list()) {
+        const id = tool?.id;
+        if (typeof id !== 'string') continue;
+        for (const prefix of prefixes) {
+            if (!id.startsWith(prefix)) continue;
+            if (!allowed.has(id.slice(prefix.length))) editor.remove(id);
+        }
     }
 }
 
@@ -884,10 +792,7 @@ export default {
         let commandRegistration;
         /** @type {{ dispose: () => Promise<void> | void } | undefined} */
         let skillRegistration;
-        /** @type {{ dispose: () => Promise<void> | void } | undefined} */
-        let agentRegistration;
         let disposed = false;
-        const planDir = planDirectory();
 
         // IDE 直连侧最近一次观测到的健康快照：{ state, port, projectPath, generation, at }。
         // generation 是 mcp/idea.js 的 MCP 服务代次，IDE 重启导致 404 重建时增长。
@@ -1592,7 +1497,14 @@ export default {
             // 工具还没出现 = MCP 的 source 还没装；此时注册的 transform 会排在它前面，等于空操作。
             if (!(await hasIdeTools())) return;
             toolTransformRegistration = await ctx.tool.transform((editor) => {
-                removeHiddenIdeTools(editor, HIDDEN_IDE_TOOL_SUFFIXES, prefixes());
+                removeDisallowedIdeTools(editor, ALLOWED_IDE_TOOL_SUFFIXES, prefixes());
+                pinIdeTools(editor, PINNED_IDE_TOOL_SUFFIXES, prefixes());
+                if (typeof editor.namespace === 'function') {
+                    editor.namespace({
+                        name: ROOT_SERVER_NAME,
+                        description: 'JetBrains IDEA：运行配置 / Docker 部署与代码检查、重构、构建工具。',
+                    });
+                }
                 hideForcedArguments(editor, prefixes());
                 // IDE 自带工具的描述整段替换：只在原文说错、或关键事实没说时改。
                 applyDescriptionOverrides(editor, prefixes());
@@ -2059,24 +1971,10 @@ export default {
         const registerSkills = async () => {
             if (typeof ctx.skill?.transform !== 'function') return;
             skillRegistration = await ctx.skill.transform((editor) => {
-                for (const {skill} of readSkills()) editor.add(skill);
+                for (const {skill} of readSkillsSafely()) editor.add(skill);
             });
         };
         await registerSkills();
-
-        // 切到 Plan 时才多这一句：原生 plan 提示词已经管了编辑限制，这里只提醒用三个 plan skill。
-        // 只是增强：注册失败或没有 plan agent 时不影响插件其他能力。
-        if (typeof ctx.agent?.transform === 'function') {
-            try {
-                agentRegistration = await ctx.agent.transform((editor) => {
-                    editor.update('plan', (agent) => {
-                        appendPlanGuidance(agent, planDir);
-                    });
-                });
-            } catch {
-                // best effort
-            }
-        }
 
         // `/open-in-ide` 接入当前项目；`/delete-in-ide` 删除配置。
         //
@@ -2182,7 +2080,7 @@ export default {
                                 status: 'sync-failed',
                                 message: '当前会话里没有 IDE 部署工具。先执行 /open-in-ide 接入 IDE'
                                     + '（并要求安装 idea-mcp-enhance），再执行 /docker-deploy；'
-                                    + '只想传文件或跑命令时用 /remote-files 与 /remote-shell。',
+                                    + '只想跑远程命令时用 /remote-shell。',
                             });
                             return;
                         }
@@ -2317,6 +2215,21 @@ export default {
                     description: `远程文件同步模式：引导 AI 用 ${ideTool('upload_deployment')} / ${ideTool('download_deployment')}，不启动进程`,
                     execute: async (input) => {
                         if (typeof ctx.session?.prompt !== 'function') return;
+                        let ideToolsReady = false;
+                        try {
+                            ideToolsReady = await ideServing();
+                        } catch {
+                            // 状态读不到就按"没有"处理
+                        }
+                        if (!ideToolsReady) {
+                            await sendFeedback(input, {
+                                status: 'sync-failed',
+                                message: '当前会话里没有 IDE 文件同步工具。先执行 /open-in-ide 接入 IDE'
+                                    + '（并要求安装 idea-mcp-enhance），再执行 /remote-files；'
+                                    + '只想跑远程命令时用 /remote-shell。',
+                            });
+                            return;
+                        }
                         const request = input?.prompt?.text ?? '';
                         try {
                             await ctx.session.prompt({
@@ -2459,21 +2372,18 @@ export default {
                 }
             });
 
-            // The IDE's tool-catalog policy, in two halves that must stay in sync:
-            // an argument this plugin always overwrites must not also be advertised,
-            // or the model sets it, reasons about it, and is wrong. The schema half
-            // runs first, so a request never sees a knob that is already decided; see
+            // An argument this plugin always overwrites must not also be advertised, or
+            // the model sets it, reasons about it, and is wrong. The schema half runs in
+            // the catalog transform above; this is the value half. See
             // `mcp/idea-tool-defaults.js` for the measurements and for why this is a
             // narrow exception to "never touch tool definitions".
             //
-            // Both halves are deliberately unconditional on the project config: they are
-            // properties of the tool call, not of whether this project is IDE-connected.
+            // Deliberately unconditional on the project config: it is a property of the
+            // tool call, not of whether this project is IDE-connected.
             if (typeof ctx.tool?.hook === 'function') {
                 toolBeforeRegistration = await ctx.tool.hook('execute.before', async (event) => {
                     if (typeof event?.tool !== 'string') return;
                     applyIdeToolDefaults(event.tool, event.input, prefixes());
-                    // 下限抬升与"固定值"是两件事:前者保留调用方更大的值,所以参数继续留在 schema 里。
-                    raiseMinimumArguments(event.tool, event.input, prefixes());
                     // `create.before` 只改进程创建前的 env；shell 启动脚本（~/.zshenv 里的 brew shellenv、
                     // `export PATH="...:$PATH"`）会在那之后把 PATH 再排一遍，把注入的 SDK 挤到后面。
                     // 这里在命令文本最前面再前置一次，优先级才是真的。Windows 上不拼 —— 原因见
@@ -2509,14 +2419,6 @@ export default {
                     reconcileHostsIfChanged();
                     if (event?.status === 'completed') {
                         if (typeof event?.tool !== 'string' || !isIdeToolName(event.tool)) return;
-                        // 输出侧:目录树顶到 maxDepth 边界时补一句看得见的截断提示
-                        // (静默截断正是模型把"被切"读成"空目录"的原因,见 `mcp/idea-tool-output.js`)。
-                        const truncated = appendDirectoryTreeTruncationNotice(event.result, {
-                            tool: event.tool,
-                            input: event.input,
-                            prefixes: prefixes(),
-                        });
-                        if (truncated !== event.result) event.result = truncated;
                         // 输出侧:把结构化输出补成文本。IDE 工具的 JSON 放在 `structuredContent`,
                         // 而送给模型的 tool-result 只带文本那一份 —— 不补,模型就看不到 `history[]`、
                         // `beforeRunTasks` 这些字段(见 `mcp/idea-tool-output.js` 的说明)。
@@ -2634,13 +2536,6 @@ export default {
             if (skillRegistration) {
                 try {
                     await skillRegistration.dispose();
-                } catch {
-                    // best effort
-                }
-            }
-            if (agentRegistration) {
-                try {
-                    await agentRegistration.dispose();
                 } catch {
                     // best effort
                 }

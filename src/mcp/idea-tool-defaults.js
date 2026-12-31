@@ -1,4 +1,4 @@
-// Arguments this plugin OWNS on the IDE's own MCP tools.
+// Arguments and descriptions this plugin OWNS on the IDE's own MCP tools.
 //
 // Two files, two different subjects — kept apart on purpose:
 //
@@ -35,7 +35,7 @@
 // halves from one table:
 //
 //   * [hideForcedArguments]     drops it from the published input schema
-//   * [applyIdeaToolDefaults]   sets the value on every call
+//   * [applyIdeToolDefaults]   sets the value on every call
 //
 // ## On rewriting a tool's schema
 //
@@ -60,13 +60,6 @@ export const FORCED_ARGUMENTS = [
     argument: 'rebuild',
     value: true,
   },
-  {
-    // `search_symbol` 默认只搜项目符号，要搜 SDK / 依赖库得模型自己记得带这个开关。
-    // 我们恒定打开并把参数从 schema 里拿掉：模型看不到这个旋钮，但拿到的永远是全的结果。
-    suffix: 'search_symbol',
-    argument: 'include_external',
-    value: true,
-  },
 ];
 
 /**
@@ -84,37 +77,6 @@ export const FORCED_ARGUMENTS = [
  */
 export const DESCRIPTION_OVERRIDES = [
   {
-    suffix: 'search_symbol',
-    why: '原文说"默认只搜项目符号，不行再带 include_external" —— 我们恒定开着它，这句就变成假话。',
-    description: `Searches for symbols (classes, methods, fields) by name fragment.
-
-Returns the declaration position (1-based line/column). This searches symbol declarations, not
-"which text mentions it" — use \`grep\` for text. For call graphs, locate the target here first,
-then pass the fully qualified name to \`analyze_calls\`.
-
-Searches the project, SDK and library symbols alike. \`paths\` narrows it with project-relative
-globs.`,
-  },
-  {
-    suffix: 'read_file',
-    why: '原文没说它和原生 read 的分工，也没说包内条目的几种写法 —— 模型会拿它读普通文件。',
-    description: `Reads a file in the project, or a source file that lives inside a dependency.
-
-Use the native \`read\` for ordinary files — it is faster. Reach for this tool when the target is
-not a plain source file:
-
-- an entry inside a dependency jar: \`<path-to.jar>!/<entry>\` (relative or absolute), or
-  \`jar://<absolute-path-to.jar>!/<entry>\`
-- the JDK image: \`jrt://…\`
-- a \`.class\` file, which is decompiled to source
-
-Paths are resolved against the project, so a path returned by \`search_symbol\` can be passed
-through as is.
-
-Returns numbered lines (1-based). Reads up to 2000 lines from the start by default; pass \`offset\`
-and \`limit\` for a slice, and \`limit\` is capped at 5000.`,
-  },
-  {
     suffix: 'build_project',
     why: '原文读起来像增量构建；我们把 rebuild 恒定为 true，每次都是全量。',
     description: `Triggers a build of the project — or of the given files — waits for completion, and returns
@@ -122,31 +84,6 @@ compilation errors and warnings.
 
 Use it to check that edits compile. The build is always a full one: the incremental switch is not
 exposed, so expect it to take a while on a large project.`,
-  },
-  {
-    suffix: 'list_directory_tree',
-    why: '原文没说为什么用它而不是 ls，也没说树会被深度截断。',
-    description: `Lists a directory as a tree, the way the \`tree\` utility does.
-
-Prefer it over \`ls\` / \`dir\` / \`find\` for exploring a project: it respects the project's content
-roots and excluded paths, so build output and dependency folders do not show up as if they were
-source.
-
-Paths are relative to the project root. The tree is cut at \`maxDepth\`; when that happens the
-result says so explicitly, so a truncated tree is never mistaken for an empty directory.`,
-  },
-  {
-    suffix: 'apply_patch',
-    why: '原文只说格式；没说它用于多文件同改、按文本不按语义、部分应用要回头补。',
-    description: `Applies a patch that touches several files at once — the Codex apply_patch format or a unified
-git diff. \`edit\` and \`write\` change one file each, and the native \`patch\` tool is not available on
-every model, so this is the tool for "the same change in a dozen files".
-
-It matches text, not meaning: to rename a symbol use the IDE's rename refactoring instead.
-
-Only the lines the patch spells out are touched. When a hunk's context does not match, that file
-is left unchanged and the result reports \`N out of M operations applied\` — check which files are
-missing and re-apply them.`,
   },
   {
     suffix: 'rename_refactoring',
@@ -188,29 +125,15 @@ Use it for the single file you want the detail on; \`lint_files\` is the batch v
 outside the project cannot be analyzed.`,
   },
   {
-    suffix: 'analyze_calls',
-    why: '原文很长；核心（比 grep 准、要有全限定名）在中间被参数细节埋掉了。',
-    description: `Builds the IDE call hierarchy for a symbol: who calls it (\`INCOMING_CALLS\`) or what it calls
-(\`OUTGOING_CALLS\`). It reads IDE call data, so it is more precise than grepping for usages.
-
-Pass \`symbolFqn\` as a fully qualified name (\`com.example.Service.run\`); if the name is ambiguous
-the tool returns the exact signatures to choose from. If you only have a short fragment, find the
-target with \`search_symbol\` first. Dependencies the IDE can resolve — source jars, decompiled
-classes — work too.
-
-The result is a tree: each node carries \`filePath\` and \`treePath\`, and passing a \`treePath\` back
-renders that subtree. \`depth\`, \`maxChildren\` and \`maxNodes\` bound the output; \`childOffset\`
-continues past a truncated \`… and n more\` line.`,
-  },
-  {
     suffix: 'get_symbol_info',
-    why: '原文同一件事说三遍；没说它和 search_symbol 的分工。',
-    description: `Returns the symbol at a position in a file: name, signature, type and documentation — the same
-information the IDE's Quick Documentation shows. When the position is a reference, the
-declaration is included when the IDE can resolve it.
+    why: '原文同一件事说三遍；要写清输入位置是 filePath + 1-based line/column，以及它返回的是解析后的声明与文档。',
+    description: `Returns the symbol at a file position: its declaration, signature, type and documentation — the
+same information the IDE's Quick Documentation shows. Input is the project-relative \`filePath\` with
+1-based \`line\` and \`column\`. When the position is a reference, the declaration is included when
+the IDE can resolve it.
 
-Use it once you know where the symbol is; \`search_symbol\` is how you find that position when you
-only know the name.`,
+Use it with a position found by CodeGraph, grep or read; it reads the IDE's resolved PSI, so it
+also works for symbols the symbol index cannot find (unless the IDE is in dumb mode).`,
   },
   {
     suffix: 'reformat_file',
@@ -220,22 +143,6 @@ only know the name.`,
 Use it after writing code so the formatting matches the project. It handles documents too — for
 Markdown it fixes table alignment and line width — and it re-reads from disk, so files written
 outside the IDE can be formatted directly.`,
-  },
-  {
-    suffix: 'get_all_open_file_paths',
-    why: '原文的 "explore current open editors" 太含糊，容易被当成"最近改过哪些文件"。',
-    description: `Lists the files currently open in IDE editors — the active one and any others — as
-project-relative paths.
-
-It reflects the editors only: a file the user edited but has not opened is not in the list. Use
-it to find out what the user is looking at right now.`,
-  },
-  {
-    suffix: 'open_file_in_editor',
-    why: '原文没说它不返回内容 —— 模型可能以为"打开"能顺便读到文件。',
-    description: `Opens a file in the IDE editor and focuses that tab.
-
-This is for showing the user a file — it returns no content. Use \`read\` to read one.`,
   },
 ];
 
@@ -272,56 +179,6 @@ export function applyIdeToolDefaults(tool, input, prefixes) {
     if (!matches) continue;
     if (input[owned.argument] === owned.value) continue;
     input[owned.argument] = owned.value;
-    changed = true;
-  }
-  return changed;
-}
-
-/**
- * Arguments this plugin only ever RAISES to a floor, never pins.
- *
- * 和 [`FORCED_ARGUMENTS`] 的区别是**单向**:调用方给了更大的值就照用,只把"太小或没给"抬到下限。
- * 所以参数必须继续留在 schema 里 —— 模型仍然需要它,`hideForcedArguments` 也不碰它。
- *
- * `list_directory_tree` 的 `maxDepth` 是**绝对深度上限**,但实际只展开到 `maxDepth-1` 层,省略时默认 5
- * (只展开 4 层)。实测(2026-10,真实 MCP 调用):`maxDepth=6` 时 Java 包树正好断在包目录那一层,而输出里
- * 没有任何截断标记 —— 一棵被切的树和一个空目录长得一模一样,模型据此判定"工具看不到这个目录",
- * 整条查询链退回 `shell` 里的 `find` / `grep` / `sed`,从此丢掉 `.gitignore` 规则。抬到 50 是实测
- * 无副作用的量级(同一目录 50 与 8 输出完全一致)。
- *
- * @type {ReadonlyArray<{ suffix: string, argument: string, minimum: number }>}
- */
-export const RAISED_ARGUMENTS = [
-  {
-    suffix: 'list_directory_tree',
-    argument: 'maxDepth',
-    minimum: 50,
-  },
-];
-
-/**
- * Raise a floor argument on one call. Never lowers, never pins.
- *
- * Mutates `input` in place and reports whether anything changed. A non-numeric
- * value counts as "not given": this function cannot vouch for what a string
- * `"6"` means, so it replaces it with the floor rather than trusting it.
- *
- * @param {unknown} tool Effective tool name for this call (`event.tool`).
- * @param {unknown} input Mutable argument draft for this call (`event.input`).
- * @param {readonly string[]} prefixes 当前 IDE 工具前缀（`ide_`）。
- * @returns {boolean} Whether `input` was modified.
- */
-export function raiseMinimumArguments(tool, input, prefixes) {
-  if (typeof tool !== 'string') return false;
-  if (input === null || typeof input !== 'object') return false;
-
-  let changed = false;
-  for (const raised of RAISED_ARGUMENTS) {
-    const matches = prefixes.some((prefix) => tool === `${prefix}${raised.suffix}`);
-    if (!matches) continue;
-    const current = input[raised.argument];
-    if (typeof current === 'number' && Number.isFinite(current) && current >= raised.minimum) continue;
-    input[raised.argument] = raised.minimum;
     changed = true;
   }
   return changed;

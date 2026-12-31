@@ -17,7 +17,6 @@
     "src/mcp/idea-tool-defaults.js",
     "src/mcp/idea-tool-output.js",
     "src/project.js",
-    "src/plan.js",
     "src/ide-launcher.js",
     "src/ide-guidance.js",
     "src/ide-connection.js",

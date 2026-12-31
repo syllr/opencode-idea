@@ -2,9 +2,9 @@
 
 - **IDE 工具在 Code Mode 里**：只能通过 `execute` 里的 `tools.ide.<tool>` 调用
   （例如 `tools.ide.run_job({ runConfig: "build" })`），不存在 `ide_<tool>` 这种扁平工具。
-- **IDE 工具补原生工具做不到的**：`tools.ide.search_symbol`、`tools.ide.analyze_calls`、
-  `tools.ide.rename_refactoring`、`tools.ide.lint_files` / `tools.ide.get_file_problems`、`tools.ide.build_project`、
-  `tools.ide.apply_patch`、`tools.ide.reformat_file`。IDE 工具只作用于当前项目。
+- **IDE 工具补原生工具做不到的**：`tools.ide.get_symbol_info`（按已知位置读取解析后的声明、签名、类型与文档，
+  包括 Javadoc / `@contract`；位置先用 CodeGraph 或 grep 找到）、`tools.ide.rename_refactoring`、`tools.ide.lint_files` /
+  `tools.ide.get_file_problems`、`tools.ide.build_project`、`tools.ide.reformat_file`。IDE 工具只作用于当前项目。
 - **校验**：改一处收尾跑一次 `tools.ide.lint_files`；改一大片 / 动接口 / 动依赖，全部改完跑一次
   `tools.ide.build_project`；全仓检查只在最后跑一次。
 - **Run configuration 按「跑起来是什么」分三类**，各有自己的工具：

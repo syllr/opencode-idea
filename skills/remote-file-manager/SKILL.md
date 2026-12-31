@@ -69,11 +69,20 @@ node assets/scan-excludes.mjs apps node_modules
 ## server
 
 host / port / username / password / 私钥文件都在 **IDE 的 SSH Configurations** 里配；
-不要往 `hosts.json` 写这些字段，也不要在 `hosts.json` 里新建 server。
+不要手工编辑 `hosts.json` 的连接字段，也不要在 `hosts.json` 里新建 server。
 
-- 需要新 server：让用户去 IDE 里配，配好后 10 秒内自动写回 `hosts.json`
+- 需要新 server：让用户去 IDE 里配，配好后 10 秒内由插件自动写回 `hosts.json`（含连接字段与凭据）
 - 项目内私钥：IDE 的 key 指到项目里的文件后，写回 `hosts.json` 会自动变成相对路径
   （推荐 `.opencode/remote-shell/privatekey/...`）；绝对路径和 `~/` 也支持
+- 项目是否忽略 `.opencode/remote-shell/` 由该项目自身的 AGENTS 规则决定
+
+## 三层合并与推送规则
+
+- 来源优先级：IDE SSH 配置 > 项目 `hosts.json` > 全局 `~/.config/remote-shell/hosts.json`；同名 server 以高优先级覆盖低优先级字段，`deployments` / `exclude` 等列表字段按名字合并，保留本地已有条目。
+- **server**：IDE 的 SSH 连接字段（含 `password` / `passphrase` / 私钥）由插件回写进项目 `hosts.json` 的连接字段；已有 `alias` / `deployments` / `exclude` 不动。
+- **deployment**：项目 `hosts.json` 是唯一事实源，只增/改推 IDE；IDE 有而 `hosts.json` 没有的只报告、不自动导入；IDE 不再自动删除已推条目。全局 `hosts.json` 的 deployment 不推 IDE，只参与本机 `remote_*`。
+- 同名冲突：deployment 名全局唯一；项目内不合规的 `localPath` 只报告该项原因，其余合规项照常同步。
+- `hosts.json` 损坏时插件不覆盖，报错并保持原文件。
 
 ## 删除
 

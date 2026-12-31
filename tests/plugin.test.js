@@ -32,7 +32,6 @@ vi.mock('../src/ide-launcher.js', async (importOriginal) => {
 
 import plugin, { ideFeedback, ideServersFromResult, needsCommandPathPrelude, projectEnvFromResult, sameProjectPath } from '../src/plugin.js';
 import { IDE_PORTS, MARK_VERSION } from '../src/ide-projects.js';
-import { appendPlanGuidance, planDirectory } from '../src/plan.js';
 import { startFakeIde } from './helpers/fake-ide.js';
 
 /** 端口是硬编码的固定值；测试会把 `IDE_PORTS` 指到假端口，用完必须还原。 */
@@ -130,7 +129,13 @@ async function waitForStable(read, quietMs = 80, timeoutMs = 2000) {
  */
 function editorFor(state) {
   return (callback) => callback({
-    list: () => Object.keys(state.toolDefinitions).map((id) => ({ id })),
+    list: () => {
+      const ids = new Set([
+        ...Object.keys(state.toolDefinitions),
+        ...state.tools.map((tool) => tool?.id).filter((id) => typeof id === 'string'),
+      ]);
+      return Array.from(ids, (id) => ({ id }));
+    },
     get: (id) => {
       const definition = state.toolDefinitions[id];
       return definition ? { id, ...definition } : undefined;
@@ -147,6 +152,9 @@ function editorFor(state) {
     },
     remove: (id) => {
       state.removedTools.push(id);
+    },
+    namespace: (namespace) => {
+      state.namespaces[namespace.name] = namespace;
     },
   });
 }
@@ -206,6 +214,8 @@ function fakeCtx(options = {}) {
     registeredTools: {},
     /** `editor.remove` 删掉的工具 id（Code Mode 下隐藏工具走注册表）。 */
     removedTools: [],
+    /** `editor.namespace` 写过的 namespace 元数据。 */
+    namespaces: {},
     /** 注册过的 tool transform；`reload` 时重放（模拟真实 OpenCode 的行为）。 */
     toolTransforms: [],
   };
@@ -464,19 +474,10 @@ describe('plugin setup', () => {
     expect(state.commands.has('workflow-manager')).toBe(true);
     // The skills are static knowledge and go in as soon as the plugin loads.
     expect([...state.skills.keys()].sort()).toEqual([
-      'plan-add',
-      'plan-edit',
-      'plan-manage',
-      'plan-tidy',
       'remote-file-manager',
       'run-config-manager',
       'workflow-manager',
     ]);
-    // Plan mode keeps its native instructions and gets guidance appended once.
-    expect(state.agents.plan.instructions.selected.startsWith('You are in Plan mode.')).toBe(true);
-    expect(state.agents.plan.instructions.selected).not.toBe('You are in Plan mode.');
-    expect(appendPlanGuidance(state.agents.plan, planDirectory())).toBe(false);
-    expect(state.agents.plan.instructions.unselected).toBe('You are no longer the Plan agent.');
 
     // Never marked, so no per-request prompt may mention IDEA. Nothing probes,
     // ever: the plugin only reacts to the request it sees.
@@ -795,15 +796,58 @@ describe('plugin setup', () => {
     await cleanup();
   });
 
-  it('injects the guidance and removes the hidden tools from the registry', async () => {
+  it('injects the guidance and keeps only allowlisted IDE tools in the registry', async () => {
     const fake = await startFakeIdeForProject();
     running = fake.server;
-    const { ctx, state } = fakeCtx({ ports: [fake.port] });
+    const allowed = [
+      'ide_get_symbol_info',
+      'ide_lint_files',
+      'ide_get_file_problems',
+      'ide_build_project',
+      'ide_reformat_file',
+      'ide_rename_refactoring',
+      'ide_list_run_configurations',
+      'ide_inspect_run_configuration',
+      'ide_run_service',
+      'ide_restart_service',
+      'ide_stop_service',
+      'ide_service_status',
+      'ide_run_job',
+      'ide_stop_job',
+      'ide_job_status',
+      'ide_list_running_services',
+      'ide_list_running_jobs',
+      'ide_run_docker',
+      'ide_docker_status',
+      'ide_list_compose_projects',
+      'ide_list_docker_configs',
+      'ide_upload_deployment',
+      'ide_download_deployment',
+    ];
+    const removed = [
+      'ide_search_symbol',
+      'ide_analyze_calls',
+      'ide_read_file',
+      'ide_list_directory_tree',
+      'ide_get_all_open_file_paths',
+      'ide_open_file_in_editor',
+      'ide_apply_patch',
+      'ide_get_project_modules',
+      'ide_git_status',
+      'ide_execute_sql_query',
+      'ide_search_text',
+      'ide_execute_terminal_command',
+      'ide_get_project_context',
+      'ide_sync_deployments',
+      // 未来 IDE 新增的工具默认不可见，必须先进白名单。
+      'ide_future_query_tool',
+    ];
+    const { ctx, state } = fakeCtx({ ports: [fake.port], ideaTools: [...allowed, ...removed] });
     const cleanup = await plugin.setup(ctx);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
 
-    // Code Mode 下 IDE 工具不在请求快照里，隐藏靠注册表删除。
+    // Code Mode 下 IDE 工具不在请求快照里，白名单靠注册表删除落地。
     const request = {
       system: [],
       tools: { edit: {}, write: {}, patch: {}, shell: {}, execute: {} },
@@ -817,29 +861,34 @@ describe('plugin setup', () => {
     // 引导必须按 Code Mode 的调用路径点名工具。
     expect(system[1].text).toContain('tools.ide.');
 
-    for (const name of [
-      'ide_git_status',
-      'ide_execute_tool',
-      'ide_xdebug_get_stack',
-      'ide_recognize_ij_module_kind',
-      'ide_generate_psi_tree',
-      'ide_get_python_environment',
-      'ide_get_repositories',
-      'ide_create_database_connection',
-      'ide_execute_sql_query',
-      'ide_search_text',
-      'ide_create_new_file',
-      'ide_execute_terminal_command',
-      // 被 list_run_configurations / run_* 取代的内置工具
-      'ide_get_run_configurations',
-      'ide_execute_run_configuration',
-    ]) {
-      expect(state.removedTools).toContain(name);
-    }
+    for (const name of removed) expect(state.removedTools).toContain(name);
+    for (const name of allowed) expect(state.removedTools).not.toContain(name);
 
-    // 保留：`apply_patch` 是部分模型唯一的多文件写入入口；`read_file` 是 jar / jrt 的唯一读法。
-    expect(state.removedTools).not.toContain('ide_apply_patch');
-    expect(state.removedTools).not.toContain('ide_read_file');
+    await cleanup();
+  });
+
+  it('pins the kept IDE tools in the Code Mode catalog', async () => {
+    const fake = await startFakeIdeForProject();
+    running = fake.server;
+    const { ctx, state } = fakeCtx({
+      ports: [fake.port],
+      ideaTools: ['ide_get_symbol_info', 'ide_lint_files', 'ide_build_project', 'ide_run_job'],
+    });
+    state.toolDefinitions.ide_get_symbol_info = { options: { codemode: true } };
+    state.toolDefinitions.ide_lint_files = { options: { codemode: { idempotent: true } } };
+    state.toolDefinitions.ide_build_project = { options: { codemode: true } };
+    state.toolDefinitions.ide_run_job = { options: { codemode: true } };
+    const cleanup = await plugin.setup(ctx);
+
+    await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
+
+    expect(state.toolDefinitions.ide_get_symbol_info.options.codemode).toEqual({ pinned: true });
+    expect(state.toolDefinitions.ide_lint_files.options.codemode).toEqual({ idempotent: true, pinned: true });
+    expect(state.toolDefinitions.ide_build_project.options.codemode).toEqual({ pinned: true });
+    // run config 工具不常驻，保持原样。
+    expect(state.toolDefinitions.ide_run_job.options.codemode).toBe(true);
+
+    await cleanup();
   });
 
   it('never probes the endpoint from the request hook', async () => {
@@ -963,48 +1012,6 @@ describe('plugin setup', () => {
     // A malformed event must not throw inside a hook OpenCode awaits.
     expect(() => before({})).not.toThrow();
     expect(() => before(undefined)).not.toThrow();
-
-    await cleanup();
-  });
-
-  it('raises the directory-tree depth and warns when the tree is cut at the boundary', async () => {
-    // 两个方向都不是"固定值":参数只抬下限(调用方给更大的值就照用),输出只追加一句提示。
-    // 起因是一次真实会话:maxDepth=6 把 Java 包树切在包目录那一层,而输出里没有任何标记,
-    // 模型把"被切"读成"空目录",整条查询链退回 shell。
-    const { ctx, state } = fakeCtx();
-    state.storage.set(`project/${projectPath}`, ideConfig(projectPath));
-    const cleanup = await plugin.setup(ctx);
-
-    // 参数侧:没传、传得太小、传了字符串,都抬到下限。
-    const before = state.toolHooks['execute.before'];
-    for (const draft of [{ directoryPath: 'src' }, { maxDepth: 6 }, { maxDepth: '6' }]) {
-      const event = { tool: 'ide_list_directory_tree', input: draft };
-      await before(event);
-      expect(event.input.maxDepth).toBe(50);
-    }
-    // 调用方要更深的树 → 原样保留。
-    const deeper = { tool: 'ide_list_directory_tree', input: { maxDepth: 200 } };
-    await before(deeper);
-    expect(deeper.input.maxDepth).toBe(200);
-
-    // 输出侧:顶到边界 → 追加提示,原有内容不动。
-    const after = state.toolHooks['execute.after'];
-    const treeOf = (text, maxDepth) => ({
-      tool: 'ide_list_directory_tree',
-      status: 'completed',
-      input: { maxDepth },
-      result: { content: [{ type: 'text', text: JSON.stringify({ tree: text }) }] },
-    });
-    const cut = treeOf('    ├── a/\n    │   └── b/', 3);
-    await after(cut);
-    expect(cut.result.content).toHaveLength(2);
-    expect(cut.result.content[1].text).toContain('maxDepth=3');
-
-    // 没顶到边界 → 引用不变,结果原样。
-    const full = treeOf('    ├── a/', 9);
-    const before9 = full.result;
-    await after(full);
-    expect(full.result).toBe(before9);
 
     await cleanup();
   });
@@ -1328,7 +1335,7 @@ describe('plugin setup', () => {
     const { ctx, state } = fakeCtx({ ports: [fake.port], toolRefreshTimeoutMs: 100 });
     const cleanup = await plugin.setup(ctx);
     const registered = [...state.skills.keys()].sort();
-    expect(registered).toEqual(['plan-add', 'plan-edit', 'plan-manage', 'plan-tidy', 'remote-file-manager', 'run-config-manager', 'workflow-manager']);
+    expect(registered).toEqual(['remote-file-manager', 'run-config-manager', 'workflow-manager']);
 
     await state.commands.get('open-in-ide').execute({ sessionID: 's1', prompt: { text: 'idea' }, delivery: 'steer' });
     expect([...state.skills.keys()].sort()).toEqual(registered);
@@ -1794,9 +1801,17 @@ describe('远程命令', () => {
       prompt: { text: 'mcp-test-project download' },
       delivery: 'steer',
     });
+    expect(state.prompts[0].text).toContain('/open-in-ide');
 
-    expect(state.prompts[0].text).toContain('用户本次的要求：mcp-test-project download');
-    expect(state.prompts[0].metadata.displayText).toContain('mcp-test-project download');
+    state.mcpServers = [{ name: 'ide', status: { status: 'connected' } }];
+    await state.commands.get('remote-files').execute({
+      sessionID: 's1',
+      prompt: { text: 'mcp-test-project download' },
+      delivery: 'steer',
+    });
+
+    expect(state.prompts[1].text).toContain('用户本次的要求：mcp-test-project download');
+    expect(state.prompts[1].metadata.displayText).toContain('mcp-test-project download');
     await cleanup();
   });
 
